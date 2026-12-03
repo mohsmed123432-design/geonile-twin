@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#071126" />
+      <stop offset="100%" stop-color="#0f2347" />
+    </linearGradient>
+    <linearGradient id="globeGrad" x1="20%" y1="15%" x2="85%" y2="85%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="55%" stop-color="#2563eb" />
+      <stop offset="100%" stop-color="#0f2966" />
+    </linearGradient>
+    <linearGradient id="nileGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399" />
+      <stop offset="100%" stop-color="#059669" />
+    </linearGradient>
+    <linearGradient id="orbitGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.25" />
+      <stop offset="50%" stop-color="#34d399" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.9" />
+    </linearGradient>
+  </defs>
+
+  <!-- Crisp dark-navy rounded-square badge -->
+  <rect x="6" y="6" width="180" height="180" rx="40" fill="url(#bgGrad)" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="4" />
+
+  <!-- Minimalist geometric globe -->
+  <circle cx="96" cy="96" r="52" fill="url(#globeGrad)" />
+
+  <!-- Subtle geometric latitude & meridian arcs -->
+  <ellipse cx="96" cy="96" rx="26" ry="52" fill="none" stroke="#bae6fd" stroke-opacity="0.28" stroke-width="3" />
+  <line x1="44" y1="96" x2="148" y2="96" stroke="#bae6fd" stroke-opacity="0.24" stroke-width="3" />
+
+  <!-- Glowing Nile curve flowing across the globe -->
+  <path
+    d="M 99 45 C 110 66, 82 86, 94 108 C 102 123, 98 137, 92 147"
+    fill="none"
+    stroke="url(#nileGrad)"
+    stroke-width="11"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 99 45 C 110 66, 82 86, 94 108 C 102 123, 98 137, 92 147"
+    fill="none"
+    stroke="#a7f3d0"
+    stroke-width="4"
+    stroke-linecap="round"
+  />
+
+  <!-- Tilted orbital ring & satellite node -->
+  <g transform="rotate(-24 96 96)">
+    <ellipse cx="96" cy="96" rx="76" ry="25" fill="none" stroke="url(#orbitGrad)" stroke-width="5.5" />
+    <circle cx="168" cy="92" r="7" fill="#fbbf24" stroke="#fffbeb" stroke-width="2" />
+  </g>
+</svg>

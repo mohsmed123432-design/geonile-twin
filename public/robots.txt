@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://mohsmed123432-design.github.io/geonile-twin/sitemap.xml

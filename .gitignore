@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Build output (built cleanly by GitHub Actions)
+dist/
+
+# Logs & local environment
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+.env
+.env.*

@@ -20,6 +20,7 @@ import type { ThemeMode } from '../types/workspace';
 
 export interface OrbitalCommandWorkspaceProps {
   groundStation: GroundStation;
+  domainExtentKm: number;
   onMoveGroundStation: (latDeg: number, lonDeg: number) => void;
   onResetGroundStation: () => void;
   onEnterDigitalTwin: () => void;
@@ -29,6 +30,7 @@ export interface OrbitalCommandWorkspaceProps {
 
 export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = ({
   groundStation,
+  domainExtentKm,
   onMoveGroundStation,
   onResetGroundStation,
   onEnterDigitalTwin,
@@ -154,6 +156,7 @@ export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = (
         selectedSatId={selectedSatId}
         onSelectSat={handleSelectSat}
         groundStation={groundStation}
+        domainExtentKm={domainExtentKm}
         onMoveGroundStation={onMoveGroundStation}
         onDiveToDigitalTwin={onEnterDigitalTwin}
         diveRequest={diveRequest}
@@ -170,6 +173,7 @@ export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = (
         selectedSatId={selectedSatId}
         onSelectSat={handleSelectSat}
         groundStation={groundStation}
+        domainExtentKm={domainExtentKm}
         onResetGroundStation={onResetGroundStation}
         onDiveToDigitalTwin={handleDiveTrigger}
         passPrediction={passPrediction}

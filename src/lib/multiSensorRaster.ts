@@ -1,8 +1,8 @@
 import * as THREE from 'three';
+import type { RealTerrainPatch } from './demSampler';
 import { fbm2D, ridgedFbm2D, seededRandom } from './noise';
 
-export const RS_SIZE = 1024;
-export const RS_DOMAIN_KM = 4.0; // 4 km x 4 km scene (~3.9m supersampled Sentinel-2/Pansharpened GSD)
+export const RS_SIZE = 512;
 
 export type LulcClassId = 0 | 1 | 2 | 3 | 4 | 5;
 
@@ -25,9 +25,12 @@ export interface PixelSample {
   lstC: number;
   sarDb: number;
   insarMmYr: number;
+  elevM: number;
 }
 
 export interface MultiSensorDataCube {
+  extentKm: number;
+  isRealSatellite: boolean;
   texBands1: THREE.DataTexture; // B2, B3, B4, B6
   texBands2: THREE.DataTexture; // B8, B11, B12, LST_norm
   texRadarAi: THREE.DataTexture; // SAR_raw, SAR_clean, InSAR_phase, LULC_cls
@@ -37,12 +40,12 @@ export interface MultiSensorDataCube {
 }
 
 export const LULC_META: Array<{ id: LulcClassId; name: string; color: string }> = [
-  { id: 0, name: 'River Water', color: '#0284c7' },
-  { id: 1, name: 'Irrigated Agriculture', color: '#16a34a' },
-  { id: 2, name: 'Dense Urban Fabric', color: '#ea580c' },
-  { id: 3, name: 'Industrial Heat Zone', color: '#dc2626' },
-  { id: 4, name: 'Highway & Bridges', color: '#ca8a04' },
-  { id: 5, name: 'Arid Desert & Wadis', color: '#a8a29e' },
+  { id: 0, name: 'Water Bodies', color: '#0284c7' },
+  { id: 1, name: 'Vegetation & Crops', color: '#16a34a' },
+  { id: 2, name: 'Urban Fabric', color: '#ea580c' },
+  { id: 3, name: 'Industrial / High-Heat', color: '#dc2626' },
+  { id: 4, name: 'Roads & Infrastructure', color: '#ca8a04' },
+  { id: 5, name: 'Bare Soil / Arid / Rock', color: '#a8a29e' },
 ];
 
 export const SPECTRAL_WAVELENGTHS = [
@@ -59,23 +62,55 @@ export const REFERENCE_CURVES: Record<
   LulcClassId,
   [number, number, number, number, number, number, number]
 > = {
-  0: [0.072, 0.066, 0.04, 0.022, 0.013, 0.006, 0.004], // River Water
-  1: [0.042, 0.079, 0.044, 0.25, 0.445, 0.19, 0.092], // Irrigated Crops
-  2: [0.118, 0.134, 0.15, 0.176, 0.208, 0.238, 0.196], // Dense Urban
-  3: [0.146, 0.166, 0.194, 0.222, 0.25, 0.312, 0.286], // Industrial Roofs
-  4: [0.088, 0.095, 0.102, 0.112, 0.125, 0.145, 0.128], // Asphalt Highway & Bridges
-  5: [0.17, 0.24, 0.32, 0.358, 0.398, 0.478, 0.418], // Arid Desert & Wadis
+  0: [0.072, 0.066, 0.04, 0.022, 0.013, 0.006, 0.004],
+  1: [0.042, 0.079, 0.044, 0.25, 0.445, 0.19, 0.092],
+  2: [0.118, 0.134, 0.15, 0.176, 0.208, 0.238, 0.196],
+  3: [0.146, 0.166, 0.194, 0.222, 0.25, 0.312, 0.286],
+  4: [0.088, 0.095, 0.102, 0.112, 0.125, 0.145, 0.128],
+  5: [0.17, 0.24, 0.32, 0.358, 0.398, 0.478, 0.418],
 };
 
-function riverCenterU(v: number): number {
-  return 0.49 + Math.sin(v * Math.PI * 2.15) * 0.075 + Math.cos(v * 5.2) * 0.022;
+function classifyRealPixel(r: number, g: number, b: number): LulcClassId {
+  const lum = (r + g + b) / 3;
+  const maxC = Math.max(r, g, b);
+  const minC = Math.min(r, g, b);
+  const sat = maxC > 0 ? (maxC - minC) / maxC : 0;
+
+  // Water: dark or cool blue/teal dominance
+  if (lum < 72 && b >= r - 2 && (b > r + 4 || lum < 45)) {
+    return 0;
+  }
+  // Vegetation / Crops: clear green excess over red & blue
+  if (g > r + 6 && g >= b - 4 && lum > 30 && lum < 175) {
+    return 1;
+  }
+  // Bright neutral industrial rooftops / concrete slabs
+  if (lum > 188 && sat < 0.22) {
+    return 3;
+  }
+  // Asphalt / road dark neutral strips
+  if (lum >= 46 && lum <= 88 && sat < 0.16) {
+    return 4;
+  }
+  // Arid sand / desert rock (warm tan: R noticeably higher than B)
+  if (r > b + 28 && lum > 115 && sat > 0.18) {
+    return 5;
+  }
+  // Dense Urban / Mixed Built-up
+  if (sat < 0.28 && lum > 82) {
+    return 2;
+  }
+  return r > g + 14 ? 5 : 1;
 }
 
 /**
- * Generates a 1024x1024 multi-band satellite raster over a realistic Nile/Giza corridor
- * with alluvial island, irrigation canals, crop parcels, street grid, bridges & desert wadis.
+ * Builds a multi-band RS cube directly from real Esri satellite imagery + AWS Terrarium DEM
+ * for the active target location & extentKm (falling back cleanly to procedural while loading).
  */
-export function buildMultiSensorDataCube(): MultiSensorDataCube {
+export function buildMultiSensorDataCube(
+  extentKm: number,
+  realPatch: RealTerrainPatch | null
+): MultiSensorDataCube {
   const S = RS_SIZE;
   const total = S * S;
   const rand = seededRandom(8484);
@@ -89,170 +124,158 @@ export function buildMultiSensorDataCube(): MultiSensorDataCube {
   const lstFloat = new Float32Array(total);
   const sarFloat = new Float32Array(total);
   const insarFloat = new Float32Array(total);
+  const elevFloat = new Float32Array(total);
   const lulcArr = new Uint8Array(total);
 
   const counts = [0, 0, 0, 0, 0, 0];
+  const useLive = Boolean(realPatch && realPatch.isLiveData);
+  const minE = realPatch?.minElevM ?? 15;
+  const elevRange = Math.max(8, (realPatch?.maxElevM ?? 95) - minE);
+  const pixelSpacingM = (extentKm * 1000) / S;
 
   for (let y = 0; y < S; y++) {
     const v = y / S;
-    const rx = riverCenterU(v);
-
     for (let x = 0; x < S; x++) {
       const u = x / S;
       const idx = y * S + x;
 
-      const dRiv = Math.abs(u - rx);
-      const nFine = fbm2D(u * 48, v * 48, 4, 2.05, 0.5, 41);
-      const nMed = fbm2D(u * 14, v * 14, 4, 2.0, 0.5, 83);
-      const wadi = ridgedFbm2D(u * 11 + 2.1, v * 11 + 0.7, 4, 2.1, 0.52, 919);
-
-      // Central Gezira-style vegetated river island
-      const islandDist = Math.hypot((u - (rx + 0.004)) * 2.6, v - 0.52);
-      const isIsland = islandDist < 0.068 + (nFine - 0.5) * 0.012;
-
-      // Secondary irrigation canals branching into agricultural valley
-      const canal1 = Math.abs(v - (0.62 + Math.sin(u * 9) * 0.025)) < 0.0045 && u > 0.22 && u < rx - 0.03;
-      const canal2 = Math.abs(u - (0.31 + Math.cos(v * 7) * 0.015)) < 0.004 && v > 0.14 && v < 0.88;
-
-      // Bridges & Arterial Highways
-      const onBridge1 = Math.abs(v - 0.34) < 0.0085 && u > 0.12 && u < 0.94;
-      const onBridge2 = Math.abs(v - 0.71) < 0.0085 && u > 0.18 && u < 0.92;
-      const onRingRoad = Math.abs(u - (0.74 + Math.sin(v * 3.1) * 0.02)) < 0.009;
-      const isHighway = onBridge1 || onBridge2 || onRingRoad;
-
-      // Industrial Heat Zone (east-south corridor)
-      const inIndustrial = u > 0.76 && u < 0.91 && v > 0.52 && v < 0.68;
-
-      // Dense Urban Fabric (East bank + West Giza urban belt)
-      const inEastUrban = !inIndustrial && u > rx + 0.045 && u < 0.94 && v > 0.08 && v < 0.92;
-      const inWestUrban = u > 0.35 && u < rx - 0.045 && v > 0.26 && v < 0.56;
-      const inUrban = inEastUrban || inWestUrban;
-
-      // Western Arid Desert Outcrops & Dendritic Wadis
-      const inDesert = u < 0.23 + (nMed - 0.5) * 0.075;
-
+      let red = 0.12;
+      let green = 0.14;
+      let blue = 0.1;
       let cls: LulcClassId = 1;
-      if ((dRiv < 0.038 + (nFine - 0.5) * 0.007 && !isIsland && !onBridge1 && !onBridge2) || canal1 || canal2) {
-        cls = 0; // River / Canal Water
-      } else if (isHighway) {
-        cls = 4; // Highway & Bridges
-      } else if (inIndustrial) {
-        cls = 3; // Industrial Heat Zone
-      } else if (inUrban) {
-        cls = 2; // Dense Urban Fabric
-      } else if (inDesert) {
-        cls = 5; // Arid Desert & Wadis
+      let elevM = 25;
+      let slope = 0;
+
+      if (useLive && realPatch) {
+        const [r8, g8, b8] = realPatch.sampleRgbNorm(u, v);
+        elevM = realPatch.sampleElevNorm(u, v);
+        const eRight = realPatch.sampleElevNorm(Math.min(1, u + 1 / S), v);
+        const eDown = realPatch.sampleElevNorm(u, Math.min(1, v + 1 / S));
+        slope =
+          Math.hypot(eRight - elevM, eDown - elevM) / Math.max(5, pixelSpacingM);
+
+        cls = classifyRealPixel(r8, g8, b8);
+
+        // Convert sRGB 0..255 to physical reflectance (approx 0.01..0.52)
+        blue = Math.max(0.008, Math.min(0.55, (b8 / 255) * 0.44));
+        green = Math.max(0.008, Math.min(0.55, (g8 / 255) * 0.44));
+        red = Math.max(0.008, Math.min(0.55, (r8 / 255) * 0.44));
       } else {
-        cls = 1; // Irrigated Agriculture (including Gezira Island parkland)
+        // Instant procedural fallback before live tiles finish downloading
+        const nFine = fbm2D(u * 26, v * 26, 3, 2.0, 0.5, 41);
+        const wadi = ridgedFbm2D(u * 9, v * 9, 3, 2.1, 0.5, 919);
+        const rx = 0.48 + Math.sin(v * Math.PI * 2.1) * 0.08;
+        const dRiv = Math.abs(u - rx);
+        if (dRiv < 0.04) cls = 0;
+        else if (u < 0.22) cls = 5;
+        else if (u > 0.62 && v > 0.3 && v < 0.75) cls = 2;
+        else cls = 1;
+        const ref = REFERENCE_CURVES[cls];
+        blue = ref[0] * (0.9 + nFine * 0.2);
+        green = ref[1] * (0.9 + nFine * 0.2);
+        red = ref[2] * (0.9 + nFine * 0.2);
+        elevM = 20 + wadi * 45;
+        slope = wadi * 0.15;
       }
 
       counts[cls]++;
       lulcArr[idx] = cls;
+      elevFloat[idx] = elevM;
 
-      // Detailed rotated crop parcels for agriculture
-      const rotU = u * 0.96 - v * 0.28;
-      const rotV = u * 0.28 + v * 0.96;
-      const parcelX = Math.floor(rotU * 34);
-      const parcelY = Math.floor(rotV * 34);
-      const hedge =
-        cls === 1 &&
-        (Math.abs((rotU * 34) % 1 - 0.5) > 0.45 || Math.abs((rotV * 34) % 1 - 0.5) > 0.45);
-      const parcelHash = ((parcelX * 37 + parcelY * 73) & 255) / 255;
-      const cropVigor = cls === 1 ? (hedge ? 0.55 : 0.62 + parcelHash * 0.55) : 1.0;
+      // Physically consistent RedEdge, NIR, SWIR1, SWIR2 from real class + RGB reflectance
+      const lumRefl = (red + green + blue) / 3;
+      const greenExcess = Math.max(0, green - red);
+      let redEdge = lumRefl * 1.15;
+      let nir = lumRefl * 1.25;
+      let swir1 = lumRefl * 1.35;
+      let swir2 = lumRefl * 1.1;
 
-      // Fine urban street grid & rooftops
-      const streetGrid =
-        cls === 2 &&
-        (Math.abs((u * 78) % 1 - 0.5) < 0.14 || Math.abs((v * 78) % 1 - 0.5) < 0.14);
-      const roofTone = cls === 2 && !streetGrid ? 0.85 + (((Math.floor(u * 78) * 19 + Math.floor(v * 78) * 41) % 9) / 8) * 0.32 : 1.0;
-
-      // Desert wadi drainage channels (darker gravel channels + bright limestone ridges)
-      const wadiChannel = cls === 5 ? Math.pow(wadi, 1.4) : 0;
-
-      const ref = REFERENCE_CURVES[cls];
-      const mod = (0.86 + nFine * 0.26) * roofTone;
+      if (cls === 0) {
+        redEdge = blue * 0.32;
+        nir = blue * 0.18;
+        swir1 = 0.008;
+        swir2 = 0.005;
+      } else if (cls === 1) {
+        const vigor = Math.min(1.3, 0.65 + greenExcess * 8.5);
+        redEdge = green * 2.4 * vigor;
+        nir = Math.min(0.56, green * 4.2 * vigor + 0.14);
+        swir1 = Math.min(0.45, lumRefl * 1.85);
+        swir2 = Math.min(0.35, lumRefl * 0.95);
+      } else if (cls === 5) {
+        redEdge = red * 1.12;
+        nir = Math.min(0.54, red * 1.26);
+        swir1 = Math.min(0.56, red * 1.48);
+        swir2 = Math.min(0.52, red * 1.3);
+      }
 
       const bands: [number, number, number, number, number, number, number] = [
-        ref[0] * mod,
-        ref[1] * mod * (cls === 1 ? 0.86 + 0.18 * cropVigor : 1),
-        ref[2] * mod * (cls === 1 ? 1.18 - 0.28 * cropVigor : 1),
-        ref[3] * mod * cropVigor,
-        ref[4] * mod * cropVigor,
-        ref[5] * mod,
-        ref[6] * mod,
+        blue,
+        green,
+        red,
+        Math.min(0.56, redEdge),
+        Math.min(0.56, nir),
+        Math.min(0.56, swir1),
+        Math.min(0.56, swir2),
       ];
+      for (let k = 0; k < 7; k++) bandsFloat[idx * 7 + k] = bands[k];
 
-      if (streetGrid) {
-        for (let k = 0; k < 7; k++) bands[k] *= 0.62;
-      }
-      if (cls === 5) {
-        const wadiMod = 0.75 + wadiChannel * 0.45;
-        for (let k = 0; k < 7; k++) bands[k] *= wadiMod;
-      }
-
-      for (let k = 0; k < 7; k++) {
-        bands[k] = Math.max(0.002, Math.min(0.58, bands[k]));
-        bandsFloat[idx * 7 + k] = bands[k];
-      }
-
-      // Land Surface Temperature (LST °C)
-      let lst = 28.0;
-      if (cls === 0) lst = 21.0 + nFine * 1.4;
-      else if (cls === 1) lst = 24.8 + (1 - cropVigor) * 5.8 + nFine * 1.8;
-      else if (cls === 2) lst = 37.8 + nMed * 5.4 - (streetGrid ? 1.9 : 0);
-      else if (cls === 3) lst = 49.0 + nFine * 6.2;
-      else if (cls === 4) lst = 43.2 + nFine * 2.2;
-      else lst = 39.5 + wadiChannel * 5.2;
+      // Thermal LST (°C): vegetation/water cool, urban/industrial warm, lapse rate w/ elevation
+      const ndviVal = (bands[4] - bands[2]) / (bands[4] + bands[2] + 1e-4);
+      const lapseC = ((elevM - minE) / 1000) * -6.5;
+      let lst = 31.0 + lumRefl * 34 - Math.max(0, ndviVal) * 11 + lapseC;
+      if (cls === 0) lst = 20.5 + lapseC;
+      if (cls === 3) lst = 46.5 + lumRefl * 12 + lapseC;
+      lst = Math.max(12, Math.min(58, lst));
       lstFloat[idx] = lst;
 
-      // SAR C-Band Backscatter (VV dB)
-      let sarCleanDb = -12.0;
-      if (cls === 0) sarCleanDb = -21.8 + nFine * 2.0;
-      else if (cls === 1) sarCleanDb = -11.5 + cropVigor * 3.4 + nFine * 1.8;
-      else if (cls === 2) sarCleanDb = streetGrid ? -14.2 : -3.2 + roofTone * 2.4 + nFine * 3.5;
-      else if (cls === 3) sarCleanDb = -0.8 + nFine * 3.8;
-      else if (cls === 4) sarCleanDb = onBridge1 || onBridge2 ? -4.5 : -15.5 + nFine * 1.6;
-      else sarCleanDb = -11.2 + wadiChannel * 6.5;
+      // SAR C-Band Backscatter (VV dB) from real slope foreshortening + urban corner reflectors
+      const slopeBoostDb = Math.min(8, slope * 32);
+      let sarCleanDb = -13.0 + slopeBoostDb;
+      if (cls === 0) sarCleanDb = -21.5;
+      else if (cls === 1) sarCleanDb = -11.0 + Math.max(0, ndviVal) * 3.5 + slopeBoostDb * 0.5;
+      else if (cls === 2 || cls === 3) sarCleanDb = -4.2 + lumRefl * 10 + slopeBoostDb * 0.4;
+      else if (cls === 4) sarCleanDb = -15.5;
+      sarCleanDb = Math.max(-24, Math.min(4, sarCleanDb));
 
-      const speckleDb = (rand() - 0.5) * 6.4;
+      const speckleDb = (rand() - 0.5) * 6.2;
       const sarRawDb = Math.max(-24, Math.min(4, sarCleanDb + speckleDb));
       sarFloat[idx] = sarCleanDb;
 
-      // InSAR Millimeter Subsidence Bowls
-      const distSub1 = Math.hypot(u - 0.72, v - 0.48);
-      const distSub2 = Math.hypot(u - 0.62, v - 0.25);
-      const subBowl =
-        Math.exp(-Math.pow(distSub1 / 0.15, 2)) * -19.2 +
-        Math.exp(-Math.pow(distSub2 / 0.11, 2)) * -10.5;
-      const insarMmYr = cls === 0 ? 0 : subBowl + (nMed - 0.5) * 1.2;
+      // InSAR Deformation / Topographic Phase Fringes
+      const distCenter = Math.hypot(u - 0.52, v - 0.48);
+      const urbanSub = cls === 2 || cls === 3 ? -8.5 : -2.5;
+      const insarMmYr =
+        cls === 0
+          ? 0
+          : Math.exp(-Math.pow(distCenter / 0.24, 2)) * urbanSub -
+            ((elevM - minE) / elevRange) * 6.0;
       insarFloat[idx] = insarMmYr;
 
-      const scaleRefl = (r: number) => Math.max(0, Math.min(255, Math.round((r / 0.6) * 255)));
-      b1[idx * 4] = scaleRefl(bands[0]);
-      b1[idx * 4 + 1] = scaleRefl(bands[1]);
-      b1[idx * 4 + 2] = scaleRefl(bands[2]);
-      b1[idx * 4 + 3] = scaleRefl(bands[3]);
+      // Pack GPU textures
+      const toByte = (val: number) =>
+        Math.max(0, Math.min(255, Math.round((val / 0.56) * 255)));
+      b1[idx * 4] = toByte(bands[0]);
+      b1[idx * 4 + 1] = toByte(bands[1]);
+      b1[idx * 4 + 2] = toByte(bands[2]);
+      b1[idx * 4 + 3] = toByte(bands[3]);
 
-      b2[idx * 4] = scaleRefl(bands[4]);
-      b2[idx * 4 + 1] = scaleRefl(bands[5]);
-      b2[idx * 4 + 2] = scaleRefl(bands[6]);
-      b2[idx * 4 + 3] = Math.max(0, Math.min(255, Math.round(((lst - 18) / 40) * 255)));
+      b2[idx * 4] = toByte(bands[4]);
+      b2[idx * 4 + 1] = toByte(bands[5]);
+      b2[idx * 4 + 2] = toByte(bands[6]);
+      b2[idx * 4 + 3] = Math.max(0, Math.min(255, Math.round(((lst - 14) / 44) * 255)));
 
-      const normDb = (db: number) => Math.max(0, Math.min(255, Math.round(((db + 24) / 28) * 255)));
+      const normDb = (db: number) =>
+        Math.max(0, Math.min(255, Math.round(((db + 24) / 28) * 255)));
       rad[idx * 4] = normDb(sarRawDb);
       rad[idx * 4 + 1] = normDb(sarCleanDb);
-      rad[idx * 4 + 2] = Math.round(((Math.abs(insarMmYr) * 0.24) % 1.0) * 255);
+      rad[idx * 4 + 2] = Math.round(((Math.abs(insarMmYr) * 0.28) % 1.0) * 255);
       rad[idx * 4 + 3] = Math.round((cls / 5) * 255);
 
-      const elev =
-        cls === 0
-          ? 8
-          : cls === 5
-            ? 145 + wadiChannel * 100
-            : cls === 2 && !streetGrid
-              ? 78 + roofTone * 35
-              : 38 + nMed * 25;
-      dem[idx * 4] = dem[idx * 4 + 1] = dem[idx * 4 + 2] = Math.min(255, Math.round(elev));
+      const elevByte = Math.max(
+        0,
+        Math.min(255, Math.round(((elevM - minE) / elevRange) * 255))
+      );
+      dem[idx * 4] = dem[idx * 4 + 1] = dem[idx * 4 + 2] = elevByte;
       dem[idx * 4 + 3] = 255;
     }
   }
@@ -265,7 +288,7 @@ export function buildMultiSensorDataCube(): MultiSensorDataCube {
     return tex;
   };
 
-  const totalKm2 = RS_DOMAIN_KM * RS_DOMAIN_KM;
+  const totalKm2 = extentKm * extentKm;
   const lulcStats: LulcStatsItem[] = LULC_META.map((m) => {
     const pct = (counts[m.id] / total) * 100;
     return {
@@ -297,24 +320,24 @@ export function buildMultiSensorDataCube(): MultiSensorDataCube {
     const green = bands7[1];
     const red = bands7[2];
     const nir = bands7[4];
-    const ndvi = (nir - red) / (nir + red + 1e-5);
-    const ndwi = (green - nir) / (green + nir + 1e-5);
-
     return {
       u: cu,
       v: cv,
       lulcId: cls,
       lulcName: LULC_META[cls].name,
       bands7,
-      ndvi,
-      ndwi,
+      ndvi: (nir - red) / (nir + red + 1e-5),
+      ndwi: (green - nir) / (green + nir + 1e-5),
       lstC: lstFloat[idx],
       sarDb: sarFloat[idx],
       insarMmYr: insarFloat[idx],
+      elevM: elevFloat[idx],
     };
   };
 
   return {
+    extentKm,
+    isRealSatellite: useLive,
     texBands1: mkTex(b1),
     texBands2: mkTex(b2),
     texRadarAi: mkTex(rad),

@@ -4,7 +4,30 @@ export type WorkspaceId =
   | 'ORBITAL_COMMAND'
   | 'MULTI_SENSOR_RS'
   | 'LIDAR_LAB'
-  | 'DIGITAL_TWIN';
+  | 'DIGITAL_TWIN'
+  | 'GLOBAL_EO_LAB';
+
+export interface ActiveLocation {
+  name: string;
+  arabicName?: string;
+  lat: number;
+  lon: number;
+  zoom: number;
+  pitch: number;
+  bearing: number;
+  altKm: number;
+}
+
+export const DEFAULT_ACTIVE_LOCATION: ActiveLocation = {
+  name: 'BWCP Obour Campus',
+  arabicName: 'كلية بنها-ووهان للدراسات العليا (فرع العبور)',
+  lat: 30.243596,
+  lon: 31.457825,
+  zoom: 18,
+  pitch: 55,
+  bearing: -15,
+  altKm: 0.08,
+};
 
 export interface WorkspaceTab {
   id: WorkspaceId;
@@ -27,12 +50,12 @@ export const WORKSPACE_TABS: WorkspaceTab[] = [
     label: 'ORBITAL ACQUISITION',
     arabicLabel: 'الرصد الفضائي المداري',
     shortTitle: 'Stage 01: Orbital Data Acquisition',
-    pipelineInput: 'Live SGP4 TLEs & WGS-84 Ephemeris',
-    pipelineOutput: 'Optical MSI & C-SAR Swaths over Giza/Nile',
+    pipelineInput: 'Live SGP4 TLEs & Active Target AOI',
+    pipelineOutput: 'Optical MSI & C-SAR Swaths over Active AOI',
     presenterSummaryEn:
-      'Live SGP4 orbital mechanics track Sentinel-1A (SAR) and Sentinel-2A (Optical) capturing multi-sensor swaths over the Giza/Nile corridor.',
+      'Live SGP4 orbital mechanics track Sentinel-1A (SAR) and Sentinel-2A (Optical) capturing multi-sensor swaths centered on the active target AOI.',
     presenterSummaryAr:
-      'تتبع مداري حي لقمري Sentinel-1A الراداري و Sentinel-2A البصري أثناء مسح نطاق الجيزة والنيل وتحديد أوقات المرور والاتصال.',
+      'تتبع مداري حي لقمري Sentinel-1A الراداري و Sentinel-2A البصري أثناء مسح نطاق الموقع المختار وتحديد أوقات المرور والاتصال.',
   },
   {
     id: 'MULTI_SENSOR_RS',
@@ -41,12 +64,12 @@ export const WORKSPACE_TABS: WorkspaceTab[] = [
     label: 'MULTI-SENSOR RS & AI4EO',
     arabicLabel: 'الاستشعار عن بُعد والذكاء الاصطناعي',
     shortTitle: 'Stage 02: Multi-Sensor RS & AI4EO',
-    pipelineInput: 'Raw Optical + SAR Swaths from Stage 01',
-    pipelineOutput: 'NDVI, LST °C, InSAR Subsidence & AI LULC Maps',
+    pipelineInput: 'Real DEM + Satellite Swaths from Stage 01',
+    pipelineOutput: 'Optical, NDVI, LST °C, SAR & InSAR Analytics',
     presenterSummaryEn:
-      'Raw orbital swaths are fused into NDVI vegetation, Thermal Heat Island LST, InSAR subsidence fringes, and Vision Transformer LULC segmentation.',
+      'Real AWS Terrarium DEM and Esri imagery fuse into NDVI vegetation, Thermal LST, SAR backscatter, InSAR fringes & LULC over any chosen extent (2–200 km).',
     presenterSummaryAr:
-      'معالجة بيانات الأقمار الصناعية لإنتاج خرائط الغطاء النباتي والحرارة السطحية وهبوط التربة بـ InSAR والتصنيف الذكي لاستخدامات الأراضي.',
+      'دمج بيانات الارتفاعات والأقمار الصناعية لإنتاج خرائط الغطاء النباتي والحرارة السطحية والرادار و InSAR لأي موقع ومساحة يتم اختيارها.',
   },
   {
     id: 'LIDAR_LAB',
@@ -55,12 +78,12 @@ export const WORKSPACE_TABS: WorkspaceTab[] = [
     label: 'AIRBORNE LiDAR LAB',
     arabicLabel: 'المسح الليزري والسحابة النقطية',
     shortTitle: 'Stage 03: Airborne 3D LiDAR Survey',
-    pipelineInput: 'Corridor AOI Mask from Stage 02',
+    pipelineInput: 'Real Site Topography & Extent from Stage 02',
     pipelineOutput: '220K Classified Points, Bare-Earth DTM & DSM',
     presenterSummaryEn:
-      'High-density UAV LiDAR scans 220,000+ multi-return points across the same corridor to classify buildings, vegetation, wires, and extract DTM/DSM.',
+      'High-density 220,000+ point LiDAR cloud sampled over the real elevation surface of the selected target to classify structures, canopies & extract DTM/DSM.',
     presenterSummaryAr:
-      'مسح جوي بالليزر عالي الكثافة (٢٢٠ ألف نقطة) لتصنيف المباني والأشجار وخطوط الجهد العالي واستخراج نماذج الارتفاعات DTM و DSM.',
+      'سحابة نقطية ليزرية (٢٢٠ ألف نقطة) مبنية على تضاريس الارتفاع الحقيقية للموقع المختار لتصنيف المباني والأشجار واستخراج DTM و DSM.',
   },
   {
     id: 'DIGITAL_TWIN',
@@ -69,11 +92,25 @@ export const WORKSPACE_TABS: WorkspaceTab[] = [
     label: '3D DIGITAL TWIN & GIS',
     arabicLabel: 'التوأم الرقمي المتكامل ونظم الـ GIS',
     shortTitle: 'Stage 04: 3D Digital Twin & GIS Fusion',
-    pipelineInput: 'Satellite AI + LiDAR DEM/LoD2 from Stages 01–03',
+    pipelineInput: 'Satellite AI + Real LiDAR DEM from Stages 01–03',
     pipelineOutput: 'Interactive Flood, Solar, Viewshed & Survey Twin',
     presenterSummaryEn:
-      'All orbital, GeoAI, LiDAR, and GIS layers fuse into a unified 3D Smart City Digital Twin for flood risk, shadow analysis, and 3D geodetic surveying.',
+      'All orbital, GeoAI, real topography, and GIS layers fuse into a unified 3D Digital Twin for flood risk, real solar shadow analysis, and 3D geodetic surveying.',
     presenterSummaryAr:
-      'دمج كافة مخرجات الرصد الفضائي والذكاء الاصطناعي والليزر في توأم رقمي ثلاثي الأبعاد لمحاكاة السيول والظلال والمساحة الجيوديسية.',
+      'دمج كافة مخرجات الرصد الفضائي والتضاريس الحقيقية في توأم رقمي ثلاثي الأبعاد لمحاكاة السيول والظلال والمساحة الجيوديسية.',
+  },
+  {
+    id: 'GLOBAL_EO_LAB',
+    stageNum: 5,
+    code: '05',
+    label: 'GLOBAL EO & GIS LAB',
+    arabicLabel: 'مختبر الرصد الفضائي العالمي والـ GIS',
+    shortTitle: 'Stage 05: Live Global EO, NASA GIBS & GEE Lab',
+    pipelineInput: 'Global MapLibre 3D Terrain & Strategic Bookmarks',
+    pipelineOutput: 'Live NASA GIBS, GEE XYZ & Open-Meteo Telemetry',
+    presenterSummaryEn:
+      'Live MapLibre 3D Terrain engine fusing Esri Optical, Sentinel-2, NASA GIBS daily imagery, Google Earth Engine XYZ layers & real-time Open-Meteo telemetry anywhere on Earth.',
+    presenterSummaryAr:
+      'منصة WebGIS ثلاثية الأبعاد تغطي كافة أنحاء مصر والعالم ببيانات NASA GIBS اليومية و Google Earth Engine ومؤشرات الطقس والتربة الحية.',
   },
 ];

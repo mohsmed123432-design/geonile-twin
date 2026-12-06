@@ -1,12 +1,13 @@
 import React from 'react';
 import {
   ArrowRight,
-  Award,
   BookOpen,
+  Building2,
   Compass,
   Cpu,
   Globe,
   Layers,
+  Map as MapIcon,
   Satellite,
   X,
 } from 'lucide-react';
@@ -21,56 +22,31 @@ export const CreditsFooterBar: React.FC<{
     <footer
       className={`z-30 flex flex-wrap items-center justify-between gap-2 border-t px-4 py-1.5 text-[11px] backdrop-blur-md transition-colors ${
         isDay
-          ? 'border-slate-300/80 bg-white/90 text-slate-700'
+          ? 'border-slate-300/80 bg-white/92 text-slate-700'
           : 'border-slate-800/90 bg-slate-950/92 text-slate-300'
       }`}
     >
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2.5">
         <span
           className={`font-mono-tabular flex items-center gap-1.5 text-[10px] font-bold tracking-wider ${
             isDay ? 'text-blue-700' : 'text-sky-400'
           }`}
         >
-          <Award className="h-3.5 w-3.5" />
-          ACADEMIC &amp; ENGINEERING CREDITS:
+          <Building2 className="h-3.5 w-3.5" />
+          GEONILE TWIN // Benha University × Wuhan University
         </span>
-
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
-          <span
-            className={`rounded border px-2 py-0.5 ${
-              isDay
-                ? 'border-blue-200 bg-blue-50 text-slate-900'
-                : 'border-sky-500/30 bg-sky-500/10 text-slate-100'
-            }`}
-          >
-            Eng. Mohamed Abbas <span className="font-arabic text-blue-600 dark:text-sky-300">(م. محمد عباس)</span>
-          </span>
-          <span className="text-slate-400">•</span>
-          <span
-            className={`rounded border px-2 py-0.5 ${
-              isDay
-                ? 'border-emerald-200 bg-emerald-50 text-slate-900'
-                : 'border-emerald-500/30 bg-emerald-500/10 text-slate-100'
-            }`}
-          >
-            Eng. Ibrahim Youssef <span className="font-arabic text-emerald-700 dark:text-emerald-300">(م. إبراهيم يوسف)</span>
-          </span>
-          <span className="text-slate-400">•</span>
-          <span
-            className={`rounded border px-2 py-0.5 ${
-              isDay
-                ? 'border-teal-200 bg-teal-50 text-slate-900'
-                : 'border-teal-500/30 bg-teal-500/10 text-slate-100'
-            }`}
-          >
-            Dr. Abeer Hegazy <span className="font-arabic text-teal-700 dark:text-teal-300">(د. عبير حجازي)</span>
-          </span>
-        </div>
+        <span className="opacity-35">|</span>
+        <span
+          dir="rtl"
+          className="font-arabic text-[11px] font-bold text-emerald-700 dark:text-emerald-300"
+        >
+          كلية بنها-ووهان للدراسات العليا (فرع العبور) — قسم الجيوماتكس (نظم المعلومات الجغرافية والاستشعار عن بُعد)
+        </span>
       </div>
 
       <div className="flex items-center gap-3">
-        <span className="font-mono-tabular hidden text-[10px] text-slate-500 md:inline">
-          CRS: WGS-84 (EPSG:4326) &amp; UTM 36N (EPSG:32636)
+        <span className="font-mono-tabular hidden text-[10px] opacity-70 md:inline">
+          CRS: WGS-84 (EPSG:4326) &amp; Dynamic UTM Zones
         </span>
         <button
           onClick={onOpenDocs}
@@ -81,7 +57,7 @@ export const CreditsFooterBar: React.FC<{
           }`}
         >
           <BookOpen className="h-3 w-3" />
-          GUIDE
+          SYSTEM GUIDE
         </button>
       </div>
     </footer>
@@ -97,9 +73,9 @@ export const DocumentationModal: React.FC<{
   const isDay = theme === 'day';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-[100000] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm">
       <div
-        className={`relative max-h-[88vh] w-full max-w-4xl overflow-y-auto rounded-xl border p-6 shadow-2xl ${
+        className={`relative max-h-[88vh] w-full max-w-5xl overflow-y-auto rounded-xl border p-6 shadow-2xl ${
           isDay
             ? 'border-slate-300 bg-white text-slate-900'
             : 'border-slate-700 bg-slate-950 text-slate-100'
@@ -109,12 +85,15 @@ export const DocumentationModal: React.FC<{
         <div className="flex items-start justify-between gap-4 border-b border-slate-300/60 pb-4 dark:border-slate-800">
           <div>
             <div className="font-mono-tabular text-xs font-bold tracking-widest text-blue-600 dark:text-sky-400">
-              GEONILE TWIN // TECHNICAL DOCUMENTATION &amp; ARCHITECTURE
+              GEONILE TWIN // BENHA UNIVERSITY × WUHAN UNIVERSITY
             </div>
             <h2 className="mt-1 text-xl font-bold">
               Integrated Geomatics &amp; GeoAI Platform{' '}
-              <span dir="rtl" className="font-arabic text-base font-bold text-emerald-600 dark:text-emerald-400">
-                — التوثيق ودليل المشروع
+              <span
+                dir="rtl"
+                className="font-arabic text-base font-bold text-emerald-600 dark:text-emerald-400"
+              >
+                — التوثيق ودليل المنصة
               </span>
             </h2>
           </div>
@@ -130,81 +109,70 @@ export const DocumentationModal: React.FC<{
           </button>
         </div>
 
-        {/* Distinguished Academic & Engineering Credits */}
-        <section className="mt-5">
-          <div className="font-mono-tabular mb-2.5 flex items-center gap-2 text-xs font-bold tracking-wider text-blue-600 dark:text-sky-400">
-            <Award className="h-4 w-4" />
-            PROJECT LEADERSHIP &amp; ENGINEERING TEAM
+        {/* Institutional Partnership Banner */}
+        <div
+          className={`mt-5 rounded-lg border p-4 ${
+            isDay
+              ? 'border-blue-200 bg-blue-50/75 text-slate-800'
+              : 'border-sky-500/30 bg-sky-500/10 text-slate-100'
+          }`}
+        >
+          <div
+            dir="rtl"
+            className="font-arabic text-base font-extrabold text-blue-700 dark:text-sky-300"
+          >
+            كلية بنها-ووهان للدراسات العليا (فرع العبور) — قسم الجيوماتكس (نظم المعلومات الجغرافية والاستشعار عن بُعد)
           </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            {[
-              {
-                en: 'Eng. Mohamed Abbas',
-                ar: 'م. محمد عباس',
-                role: 'Geomatics Systems & GeoAI Lead',
-                accent: 'border-blue-500/40 bg-blue-500/8',
-              },
-              {
-                en: 'Eng. Ibrahim Youssef',
-                ar: 'م. إبراهيم يوسف',
-                role: '3D Digital Twin & LiDAR Engineering',
-                accent: 'border-emerald-500/40 bg-emerald-500/8',
-              },
-              {
-                en: 'Dr. Abeer Hegazy',
-                ar: 'د. عبير حجازي',
-                role: 'Academic Supervision & Remote Sensing Advisor',
-                accent: 'border-teal-500/40 bg-teal-500/8',
-              },
-            ].map((person) => (
-              <div
-                key={person.en}
-                className={`rounded-lg border p-3.5 ${person.accent}`}
-              >
-                <div className="text-sm font-bold">{person.en}</div>
-                <div dir="rtl" className="font-arabic text-sm font-bold text-blue-600 dark:text-sky-300">
-                  {person.ar}
-                </div>
-                <div className="mt-1 text-xs opacity-75">{person.role}</div>
-              </div>
-            ))}
+          <div className="mt-1.5 text-xs leading-relaxed opacity-85">
+            Joint Scientific WebGIS &amp; Digital Twin Architecture •{' '}
+            <strong>Benha University (Obour Campus)</strong> ×{' '}
+            <strong>Wuhan University</strong> — unifying live orbital tracking, real-world AWS
+            Terrarium DEM &amp; Esri/NASA/GEE satellite imagery, 220K+ 3D LiDAR analysis, and
+            urban Digital Twin simulations for any target site worldwide.
           </div>
-        </section>
+        </div>
 
-        {/* 4-Stage Connected Geomatics Data Pipeline */}
+        {/* 5-Stage Connected Geomatics Data Pipeline */}
         <section className="mt-6">
           <div className="font-mono-tabular mb-2.5 text-xs font-bold tracking-wider text-emerald-600 dark:text-emerald-400">
-            4-STAGE CONNECTED GEOMATICS DATA PIPELINE (GIZA / NILE CORRIDOR)
+            5-STAGE UNIFIED GEOMATICS &amp; GLOBAL EO DATA PIPELINE
           </div>
-          <div className="grid gap-2.5 md:grid-cols-4">
+          <div className="grid gap-2.5 md:grid-cols-5">
             {[
               {
                 step: '01',
                 title: 'Orbital Acquisition',
                 ar: 'الرصد الفضائي المداري',
                 icon: <Satellite className="h-4 w-4 text-blue-600 dark:text-sky-400" />,
-                desc: 'SGP4 propagation for Sentinel-1A SAR, Sentinel-2A MSI, Landsat 9, EgyptSat-A & Nilesat-301.',
+                desc: 'SGP4 propagation for Sentinel-1A SAR, Sentinel-2A MSI, Landsat 9, EgyptSat-A & Nilesat-301 over any AOI.',
               },
               {
                 step: '02',
                 title: 'Multi-Sensor & AI4EO',
                 ar: 'الاستشعار والذكاء الاصطناعي',
                 icon: <Cpu className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
-                desc: '1024px multi-band spectral analytics (RGB, CIR, NDVI, NDWI, LST °C, SAR VV, InSAR & ViT LULC).',
+                desc: 'Real-world DEM + Esri imagery fusion (RGB, CIR, NDVI, NDWI, LST °C, SAR VV, InSAR & LULC) at 2–200 km.',
               },
               {
                 step: '03',
                 title: 'Airborne 3D LiDAR',
                 ar: 'المسح الليزري والسحابة النقطية',
                 icon: <Layers className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
-                desc: '220,000+ multi-return points with ASPRS classification, Bare-Earth DTM extraction & 2D profile slicing.',
+                desc: '220,000+ multi-return points anchored to real site elevation, ASPRS filtering, Bare DTM & 2D profile slicer.',
               },
               {
                 step: '04',
                 title: '3D Digital Twin & GIS',
                 ar: 'التوأم الرقمي المتكامل',
                 icon: <Globe className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
-                desc: 'LoD2 buildings, flood surge simulation, dynamic solar shadows, 3D laser survey & 360° viewshed.',
+                desc: 'Real topography LoD2 twin, flood surge simulator, dynamic solar shadows, 3D laser survey & 360° viewshed.',
+              },
+              {
+                step: '05',
+                title: 'Global EO & GIS Lab',
+                ar: 'مختبر الرصد العالمي الحي',
+                icon: <MapIcon className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
+                desc: 'MapLibre 3D DEM, Esri/Sentinel-2, NASA GIBS daily layers, Google Earth Engine XYZ & Open-Meteo telemetry.',
               },
             ].map((stage) => (
               <div
@@ -220,7 +188,10 @@ export const DocumentationModal: React.FC<{
                   {stage.icon}
                 </div>
                 <div className="mt-1.5 text-xs font-bold">{stage.title}</div>
-                <div dir="rtl" className="font-arabic text-[11px] font-bold text-blue-600 dark:text-sky-400">
+                <div
+                  dir="rtl"
+                  className="font-arabic text-[11px] font-bold text-blue-600 dark:text-sky-400"
+                >
                   {stage.ar}
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed opacity-80">{stage.desc}</p>
@@ -241,10 +212,18 @@ export const DocumentationModal: React.FC<{
               COORDINATE REFERENCE SYSTEMS (CRS)
             </div>
             <ul className="font-mono-tabular space-y-1.5 text-xs">
-              <li>• Primary Geographic CRS: <strong>WGS-84 (EPSG:4326)</strong></li>
-              <li>• Projected Metric CRS: <strong>UTM Zone 36N (EPSG:32636)</strong></li>
-              <li>• Study Site Origin: <strong>30.0131° N, 31.2089° E (Giza / Cairo)</strong></li>
-              <li>• Vertical Datum: <strong>Nile Mean Datum (~18.0m ASL)</strong></li>
+              <li>
+                • Primary Geographic CRS: <strong>WGS-84 (EPSG:4326)</strong>
+              </li>
+              <li>
+                • Projected Metric CRS: <strong>Dynamic UTM Zone (EPSG:32636 for Egypt)</strong>
+              </li>
+              <li>
+                • Default Hub Origin: <strong>30.243596° N, 31.457825° E (BWCP Obour Campus)</strong>
+              </li>
+              <li>
+                • Global Elevation Source: <strong>AWS Terrarium DEM + Open-Meteo</strong>
+              </li>
             </ul>
           </div>
 
@@ -258,10 +237,18 @@ export const DocumentationModal: React.FC<{
               SENSOR &amp; SURVEY SPECIFICATIONS
             </div>
             <ul className="font-mono-tabular space-y-1.5 text-xs">
-              <li>• Sentinel-1A C-SAR: <strong>5.405 GHz • 250km Swath • 29° Off-Nadir</strong></li>
-              <li>• Sentinel-2A MSI: <strong>13 Bands (0.49–2.19 µm) • 10m GSD</strong></li>
-              <li>• UAV Airborne LiDAR: <strong>532/1064nm • Multi-Return ASPRS</strong></li>
-              <li>• City Digital Twin: <strong>LoD2 Buildings • InSAR mm/yr • Solar MWh</strong></li>
+              <li>
+                • Sentinel-1A C-SAR: <strong>5.405 GHz • 250km Swath • 29° Off-Nadir</strong>
+              </li>
+              <li>
+                • Sentinel-2A MSI &amp; GEE: <strong>13 Bands (0.49–2.19 µm) • 10m GSD</strong>
+              </li>
+              <li>
+                • UAV Airborne LiDAR: <strong>532/1064nm • Multi-Return ASPRS</strong>
+              </li>
+              <li>
+                • Configurable AOI Extent: <strong>2 km – 200 km Dynamic Analysis Window</strong>
+              </li>
             </ul>
           </div>
         </section>

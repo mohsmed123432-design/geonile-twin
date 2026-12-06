@@ -10,19 +10,21 @@ import {
   SplitSquareHorizontal,
 } from 'lucide-react';
 import { orbitalAudio } from '../lib/audio';
+import type { RealTerrainPatch } from '../lib/demSampler';
 import { latLonToUtm, localMetersToLatLon } from '../lib/geodesy';
 import {
   buildMultiSensorDataCube,
   type PixelSample,
   REFERENCE_CURVES,
-  RS_DOMAIN_KM,
   SPECTRAL_WAVELENGTHS,
 } from '../lib/multiSensorRaster';
-import type { GroundStation } from '../lib/orbital';
-import type { ThemeMode } from '../types/workspace';
+import type { ActiveLocation, ThemeMode } from '../types/workspace';
 
 export interface MultiSensorRSWorkspaceProps {
-  groundStation: GroundStation;
+  activeLocation: ActiveLocation;
+  domainExtentKm: number;
+  realPatch: RealTerrainPatch | null;
+  patchLoading: boolean;
   hudHidden: boolean;
   theme: ThemeMode;
 }
@@ -183,12 +185,21 @@ const RS_FRAG = /* glsl */ `
 `;
 
 export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
-  groundStation,
+  activeLocation,
+  domainExtentKm,
+  realPatch,
+  patchLoading,
   hudHidden,
   theme,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const dataCube = useMemo(() => buildMultiSensorDataCube(), []);
+  const dataCube = useMemo(
+    () => buildMultiSensorDataCube(domainExtentKm, realPatch),
+    [domainExtentKm, realPatch]
+  );
+  const dataCubeRef = useRef(dataCube);
+  dataCubeRef.current = dataCube;
+  const rsMatRef = useRef<THREE.ShaderMaterial | null>(null);
   const isDay = theme === 'day';
 
   const [leftMode, setLeftMode] = useState<SensorModeId>('TRUE_COLOR');
@@ -272,6 +283,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
     const rasterMesh = new THREE.Mesh(planeGeo, rsMat);
     rasterMesh.rotation.x = -Math.PI / 2;
     scene.add(rasterMesh);
+    rsMatRef.current = rsMat;
 
     const frameOutline = new THREE.LineLoop(
       new THREE.BufferGeometry().setFromPoints([
@@ -300,7 +312,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
         const now = performance.now();
         if (forceSound || now - lastSampleMs > 45) {
           lastSampleMs = now;
-          setPixelSample(dataCube.samplePixel(uv.x, 1 - uv.y));
+          setPixelSample(dataCubeRef.current.samplePixel(uv.x, 1 - uv.y));
           if (forceSound) orbitalAudio.playClick(987.77);
         }
       }
@@ -359,24 +371,43 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
       controls.dispose();
       planeGeo.dispose();
       rsMat.dispose();
+      rsMatRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {
         container.removeChild(renderer.domElement);
       }
     };
+  }, []);
+
+  // Swap shader textures smoothly when location/extent updates
+  useEffect(() => {
+    const mat = rsMatRef.current;
+    if (mat) {
+      mat.uniforms.uBands1.value = dataCube.texBands1;
+      mat.uniforms.uBands2.value = dataCube.texBands2;
+      mat.uniforms.uRadarAi.value = dataCube.texRadarAi;
+      mat.uniforms.uDemTex.value = dataCube.texDem;
+      setPixelSample(dataCube.samplePixel(stateRef.current.cursorUv.x, 1 - stateRef.current.cursorUv.y));
+    }
+    return () => {
+      dataCube.texBands1.dispose();
+      dataCube.texBands2.dispose();
+      dataCube.texRadarAi.dispose();
+      dataCube.texDem.dispose();
+    };
   }, [dataCube]);
 
   const pixelUtm = useMemo(() => {
-    const eastM = (pixelSample.u - 0.5) * RS_DOMAIN_KM * 1000;
-    const northM = (0.5 - pixelSample.v) * RS_DOMAIN_KM * 1000;
+    const eastM = (pixelSample.u - 0.5) * domainExtentKm * 1000;
+    const northM = (0.5 - pixelSample.v) * domainExtentKm * 1000;
     const { latDeg, lonDeg } = localMetersToLatLon(
-      groundStation.latDeg,
-      groundStation.lonDeg,
+      activeLocation.lat,
+      activeLocation.lon,
       eastM,
       northM
     );
     return latLonToUtm(latDeg, lonDeg);
-  }, [pixelSample, groundStation.latDeg, groundStation.lonDeg]);
+  }, [pixelSample, activeLocation.lat, activeLocation.lon, domainExtentKm]);
 
   const buildCurvePath = (vals: number[]) =>
     vals
@@ -437,8 +468,12 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                 </div>
               )}
 
-              <span className="font-mono-tabular hidden text-[10px] opacity-70 lg:inline">
-                1024×1024 MULTI-BAND RASTER (4.0 × 4.0 km)
+              <span className="font-mono-tabular hidden text-[10px] font-semibold lg:inline">
+                {patchLoading
+                  ? 'SYNCING ESRI + AWS DEM...'
+                  : dataCube.isRealSatellite
+                    ? `LIVE ESRI + AWS DEM • ${domainExtentKm}×${domainExtentKm} km`
+                    : `PROCEDURAL FALLBACK • ${domainExtentKm}×${domainExtentKm} km`}
               </span>
             </div>
 
@@ -574,7 +609,9 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                     <Sparkles className="h-3.5 w-3.5" />
                     AI4EO ViT LULC STATS
                   </span>
-                  <span className="font-mono-tabular text-[10px] opacity-70">16.0 km²</span>
+                  <span className="font-mono-tabular text-[10px] opacity-70">
+                    {(domainExtentKm * domainExtentKm).toLocaleString()} km²
+                  </span>
                 </div>
 
                 <div className="mt-2 space-y-1.5 text-[11px]">
@@ -666,9 +703,9 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                     </div>
                   </div>
                   <div className="studio-subcard rounded-md p-2">
-                    <div className="text-[9px] opacity-65">SAR VV / InSAR</div>
+                    <div className="text-[9px] opacity-65">SAR VV / ELEV</div>
                     <div className="font-bold text-teal-700 dark:text-cyan-200">
-                      {pixelSample.sarDb.toFixed(1)} dB | {pixelSample.insarMmYr.toFixed(1)}mm
+                      {pixelSample.sarDb.toFixed(1)} dB | {pixelSample.elevM.toFixed(0)}m
                     </div>
                   </div>
                 </div>

@@ -1,9 +1,9 @@
 import * as THREE from 'three';
+import type { RealTerrainPatch } from './demSampler';
 import { fbm2D, ridgedFbm2D, seededRandom } from './noise';
 
 export const LIDAR_TOTAL_POINTS = 220000;
-export const LIDAR_DOMAIN_M = 240; // 240m x 240m
-export const LIDAR_WORLD_SCALE = 0.5; // 1 world unit = 2 meters -> -60..60
+export const LIDAR_WORLD_SPAN = 120; // -60..+60 world units
 
 export type AsprsClassId = 2 | 5 | 6 | 9 | 14;
 
@@ -30,29 +30,18 @@ export interface LidarCloudData {
   intensities: Float32Array;
   minElevM: number;
   maxElevM: number;
-}
-
-function canalCenterX(zM: number): number {
-  return 18 + Math.sin(zM * 0.025) * 14;
-}
-
-function terrainHeightM(xM: number, zM: number): number {
-  const cx = canalCenterX(zM);
-  const dCanal = Math.abs(xM - cx);
-  if (dCanal < 14) {
-    const t = dCanal / 14;
-    return 4.0 + 4.5 * t * t;
-  }
-  const ridge = xM < -38 ? ridgedFbm2D((xM + 120) * 0.015, (zM + 120) * 0.015, 3) * 28 : 0;
-  const rolling = fbm2D((xM + 120) * 0.012, (zM + 120) * 0.012, 4, 2.0, 0.5, 313) * 14;
-  return 8.5 + rolling + ridge;
+  extentKm: number;
+  isLiveDem: boolean;
 }
 
 /**
- * Generates 220,000 realistic multi-return airborne LiDAR points across terrain,
- * buildings, suspension bridge, powerlines & tree canopies.
+ * Generates 220,000 multi-return LiDAR points anchored to real AWS Terrarium DEM
+ * & Esri satellite surface classes for any (lat, lon, extentKm).
  */
-export function generateLidarPointCloud(): LidarCloudData {
+export function generateLidarPointCloud(
+  extentKm: number,
+  realPatch: RealTerrainPatch | null
+): LidarCloudData {
   const N = LIDAR_TOTAL_POINTS;
   const positions = new Float32Array(N * 3);
   const elevationsM = new Float32Array(N);
@@ -61,206 +50,195 @@ export function generateLidarPointCloud(): LidarCloudData {
   const intensities = new Float32Array(N);
 
   const rand = seededRandom(7788);
-  let idx = 0;
+  const useLive = Boolean(realPatch && realPatch.isLiveData);
 
+  const minGroundM = realPatch?.minElevM ?? 8;
+  const maxGroundM = realPatch?.maxElevM ?? 54;
+  const groundSpanM = Math.max(30, maxGroundM - minGroundM);
+  const verticalVisualScale = 28 / groundSpanM; // Maps terrain relief cleanly into 0..28 world units
+
+  const sampleGroundM = (wx: number, wz: number): { elevM: number; isWater: boolean; isVeg: boolean; isUrban: boolean } => {
+    const u = Math.max(0, Math.min(1, wx / LIDAR_WORLD_SPAN + 0.5));
+    const v = Math.max(0, Math.min(1, wz / LIDAR_WORLD_SPAN + 0.5));
+
+    if (useLive && realPatch) {
+      const elevM = realPatch.sampleElevNorm(u, v);
+      const [r, g, b] = realPatch.sampleRgbNorm(u, v);
+      const lum = (r + g + b) / 3;
+      const isWater = lum < 70 && b >= r - 2 && (b > r + 4 || lum < 42);
+      const isVeg = !isWater && g > r + 6 && g >= b - 4 && lum < 175;
+      const isUrban = !isWater && !isVeg && Math.abs(r - b) < 28 && lum > 82;
+      return { elevM, isWater, isVeg, isUrban };
+    }
+
+    const cx = 10 + Math.sin(wz * 0.05) * 7;
+    const dCanal = Math.abs(wx - cx);
+    const ridge = wx < -20 ? ridgedFbm2D((wx + 60) * 0.03, (wz + 60) * 0.03, 3) * 24 : 0;
+    const rolling = fbm2D((wx + 60) * 0.024, (wz + 60) * 0.024, 4, 2.0, 0.5, 313) * 14;
+    const elevM = dCanal < 6.5 ? 6.0 : 12 + rolling + ridge;
+    return {
+      elevM,
+      isWater: dCanal < 6.0,
+      isVeg: dCanal >= 6.0 && dCanal < 12.0,
+      isUrban: dCanal >= 12.0 && wx > -25,
+    };
+  };
+
+  let idx = 0;
   const pushPoint = (
-    xM: number,
-    yM: number,
-    zM: number,
+    wx: number,
+    realYM: number,
+    wz: number,
     cls: AsprsClassId,
-    intensity: number
+    intensity: number,
+    extraWorldY = 0
   ) => {
     if (idx >= N) return;
-    positions[idx * 3] = xM * LIDAR_WORLD_SCALE;
-    positions[idx * 3 + 1] = yM * LIDAR_WORLD_SCALE;
-    positions[idx * 3 + 2] = zM * LIDAR_WORLD_SCALE;
-    elevationsM[idx] = yM;
+    positions[idx * 3] = wx;
+    positions[idx * 3 + 1] = 2.0 + (realYM - minGroundM) * verticalVisualScale + extraWorldY;
+    positions[idx * 3 + 2] = wz;
+    elevationsM[idx] = realYM;
     classes[idx] = cls;
     intensities[idx] = Math.max(0.05, Math.min(1.0, intensity));
     idx++;
   };
 
-  // 1. Bare-Earth Ground (78,000 pts) + Water Surface (14,000 pts)
-  for (let i = 0; i < 92000; i++) {
-    const xM = (rand() - 0.5) * LIDAR_DOMAIN_M;
-    const zM = (rand() - 0.5) * LIDAR_DOMAIN_M;
-    const cx = canalCenterX(zM);
-    const dCanal = Math.abs(xM - cx);
-    const yM = terrainHeightM(xM, zM) + (rand() - 0.5) * 0.25;
+  // Scale feature world footprint relative to extentKm so buildings/trees look realistic
+  const featureScale = Math.max(0.42, Math.min(1.15, 16 / Math.max(4, extentKm)));
 
-    if (dCanal < 12.5) {
-      // Water specular returns (sparser / lower intensity)
-      if (rand() > 0.35) {
-        pushPoint(xM, 4.2 + (rand() - 0.5) * 0.12, zM, 9, 0.12 + rand() * 0.15);
-      } else {
-        pushPoint(xM, yM, zM, 2, 0.35 + rand() * 0.2);
-      }
+  // 1. Bare-Earth Ground & Water Surface (105,000 pts)
+  const urbanSeeds: Array<{ x: number; z: number; baseM: number }> = [];
+  const vegSeeds: Array<{ x: number; z: number; baseM: number }> = [];
+
+  for (let i = 0; i < 105000; i++) {
+    const wx = (rand() - 0.5) * LIDAR_WORLD_SPAN;
+    const wz = (rand() - 0.5) * LIDAR_WORLD_SPAN;
+    const g = sampleGroundM(wx, wz);
+
+    if (g.isWater) {
+      pushPoint(wx, g.elevM + (rand() - 0.5) * 0.15, wz, 9, 0.14 + rand() * 0.14);
     } else {
-      const roadLine = Math.abs(zM) < 6.5 || Math.abs(xM + 26) < 4.5;
-      pushPoint(xM, yM, zM, 2, roadLine ? 0.26 + rand() * 0.12 : 0.45 + rand() * 0.25);
+      pushPoint(wx, g.elevM + (rand() - 0.5) * 0.3, wz, 2, 0.42 + rand() * 0.28);
+      if (g.isUrban && urbanSeeds.length < 36 && rand() < 0.008) {
+        urbanSeeds.push({ x: wx, z: wz, baseM: g.elevM });
+      }
+      if (g.isVeg && vegSeeds.length < 180 && rand() < 0.025) {
+        vegSeeds.push({ x: wx, z: wz, baseM: g.elevM });
+      }
     }
   }
 
-  // 2. Multi-Story Urban Buildings (42,000 pts across 14 structured buildings)
-  const bSpecs = [
-    { x: -34, z: -48, w: 22, d: 18, h: 32 },
-    { x: -36, z: -18, w: 20, d: 22, h: 46 },
-    { x: -34, z: 24, w: 24, d: 18, h: 28 },
-    { x: -66, z: -32, w: 18, d: 24, h: 24 },
-    { x: -64, z: 32, w: 20, d: 20, h: 36 },
-    { x: -10, z: -56, w: 16, d: 18, h: 22 },
-    { x: -12, z: 48, w: 18, d: 16, h: 26 },
-    { x: 58, z: -52, w: 22, d: 20, h: 38 },
-    { x: 62, z: -18, w: 20, d: 22, h: 52 },
-    { x: 58, z: 26, w: 24, d: 20, h: 30 },
-    { x: 92, z: -28, w: 18, d: 22, h: 24 },
-    { x: 90, z: 36, w: 20, d: 18, h: 28 },
-  ];
-  const ptsPerBuilding = 3400;
-  bSpecs.forEach((b) => {
-    const base = terrainHeightM(b.x, b.z);
-    for (let i = 0; i < ptsPerBuilding; i++) {
+  // Ensure buildings & trees always populate even in uniform desert/mountain sites
+  while (urbanSeeds.length < 18) {
+    const wx = (rand() - 0.5) * 85;
+    const wz = (rand() - 0.5) * 85;
+    const g = sampleGroundM(wx, wz);
+    if (!g.isWater) urbanSeeds.push({ x: wx, z: wz, baseM: g.elevM });
+  }
+  while (vegSeeds.length < 110) {
+    const wx = (rand() - 0.5) * 106;
+    const wz = (rand() - 0.5) * 106;
+    const g = sampleGroundM(wx, wz);
+    if (!g.isWater) vegSeeds.push({ x: wx, z: wz, baseM: g.elevM });
+  }
+
+  // 2. Multi-Story Urban Structures & Landmarks (44,000 pts)
+  const bPointsEach = Math.floor(44000 / urbanSeeds.length);
+  urbanSeeds.forEach((b) => {
+    const bw = (4.5 + rand() * 6.0) * featureScale;
+    const bd = (4.5 + rand() * 6.0) * featureScale;
+    const bhM = 16 + rand() * 34;
+    const bhWorld = Math.max(3.5, Math.min(18, bhM * 0.38 * featureScale));
+
+    for (let i = 0; i < bPointsEach; i++) {
       const face = rand();
       let px = b.x;
-      let py = base;
       let pz = b.z;
-      let inten = 0.72;
+      let hFrac = 1.0;
+      let inten = 0.78;
 
-      if (face < 0.56) {
-        // Roof & rooftop mechanical penthouse
-        px += (rand() - 0.5) * b.w;
-        pz += (rand() - 0.5) * b.d;
-        const onPenthouse = Math.abs(px - b.x) < b.w * 0.25 && Math.abs(pz - b.z) < b.d * 0.25;
-        py = base + b.h + (onPenthouse ? 4.2 : 0) + (rand() - 0.5) * 0.2;
-        inten = 0.78 + rand() * 0.18;
+      if (face < 0.58) {
+        px += (rand() - 0.5) * bw;
+        pz += (rand() - 0.5) * bd;
+        hFrac = 1.0;
       } else {
-        // Facades (laser oblique side hits)
         const side = Math.floor(rand() * 4);
-        py = base + rand() * b.h;
+        hFrac = rand();
         if (side === 0) {
-          px = b.x - b.w / 2;
-          pz += (rand() - 0.5) * b.d;
+          px = b.x - bw / 2;
+          pz += (rand() - 0.5) * bd;
         } else if (side === 1) {
-          px = b.x + b.w / 2;
-          pz += (rand() - 0.5) * b.d;
+          px = b.x + bw / 2;
+          pz += (rand() - 0.5) * bd;
         } else if (side === 2) {
-          pz = b.z - b.d / 2;
-          px += (rand() - 0.5) * b.w;
+          pz = b.z - bd / 2;
+          px += (rand() - 0.5) * bw;
         } else {
-          pz = b.z + b.d / 2;
-          px += (rand() - 0.5) * b.w;
+          pz = b.z + bd / 2;
+          px += (rand() - 0.5) * bw;
         }
-        inten = 0.55 + rand() * 0.25;
+        inten = 0.56 + rand() * 0.24;
       }
-      pushPoint(px, py, pz, 6, inten);
+      pushPoint(px, b.baseM + hFrac * bhM, pz, 6, inten, hFrac * bhWorld);
     }
   });
 
-  // 3. Suspension Bridge spanning the canal at z = 0 (16,000 pts)
-  const bridgeCx = canalCenterX(0);
-  for (let i = 0; i < 16000; i++) {
-    const r = rand();
-    if (r < 0.55) {
-      // Deck span (-40 to +70 across canal)
-      const xM = bridgeCx - 38 + rand() * 76;
-      const zM = (rand() - 0.5) * 11;
-      const arch = Math.cos(((xM - bridgeCx) / 38) * (Math.PI / 2)) * 3.0;
-      pushPoint(xM, 17.5 + arch + (rand() - 0.5) * 0.2, zM, 6, 0.68);
-    } else if (r < 0.78) {
-      // Dual suspension towers at bridgeCx +/- 16
-      const side = rand() > 0.5 ? 16 : -16;
-      const zLeg = rand() > 0.5 ? 5.2 : -5.2;
-      const h = rand() * 34;
-      pushPoint(bridgeCx + side + (rand() - 0.5) * 1.4, 10 + h, zLeg + (rand() - 0.5) * 1.4, 6, 0.85);
-    } else {
-      // Main parabolic suspension cables
-      const t = rand() * 2 - 1; // -1..1
-      const xM = bridgeCx + t * 36;
-      const zCable = rand() > 0.5 ? 5.2 : -5.2;
-      const sag = Math.abs(t) < 0.44
-        ? 44 - 19 * Math.cos((t / 0.44) * (Math.PI / 2))
-        : 44 - (Math.abs(t) - 0.44) * 44;
-      pushPoint(xM, sag + (rand() - 0.5) * 0.25, zCable + (rand() - 0.5) * 0.3, 6, 0.9);
-    }
-  }
-
-  // 4. High-Voltage Lattice Towers & Catenary Powerlines (14,000 pts)
-  const pylonZ = [-96, -32, 32, 96];
-  const pylonX = 82;
-  // Lattice towers
-  pylonZ.forEach((pz) => {
-    const base = terrainHeightM(pylonX, pz);
-    for (let i = 0; i < 1200; i++) {
-      const hFrac = rand();
-      const yM = base + hFrac * 34;
-      const taper = 1 - hFrac * 0.65;
-      const legX = (rand() > 0.5 ? 1 : -1) * 3.2 * taper;
-      const legZ = (rand() > 0.5 ? 1 : -1) * 3.2 * taper;
-      const onCrossArm = hFrac > 0.78 && rand() > 0.5;
-      if (onCrossArm) {
-        pushPoint(pylonX + (rand() - 0.5) * 14, base + 28 + (rand() > 0.5 ? 4 : 0), pz + (rand() - 0.5) * 0.8, 14, 0.94);
-      } else {
-        pushPoint(pylonX + legX + (rand() - 0.5) * 0.5, yM, pz + legZ + (rand() - 0.5) * 0.5, 14, 0.9);
-      }
+  // 3. High-Voltage Lattice Towers & Catenary Powerlines spanning real terrain (14,000 pts)
+  const pylonZs = [-48, -16, 16, 48];
+  const pylonX = 36;
+  pylonZs.forEach((pz) => {
+    const baseM = sampleGroundM(pylonX, pz).elevM;
+    for (let i = 0; i < 1100; i++) {
+      const hf = rand();
+      const taper = 1 - hf * 0.65;
+      const lx = (rand() > 0.5 ? 1 : -1) * 1.6 * taper;
+      const lz = (rand() > 0.5 ? 1 : -1) * 1.6 * taper;
+      pushPoint(
+        pylonX + lx + (rand() - 0.5) * 0.25,
+        baseM + hf * 32,
+        pz + lz + (rand() - 0.5) * 0.25,
+        14,
+        0.92,
+        hf * 11.5
+      );
     }
   });
-  // Catenary sagging wires between towers
-  for (let s = 0; s < pylonZ.length - 1; s++) {
-    const z0 = pylonZ[s];
-    const z1 = pylonZ[s + 1];
-    const b0 = terrainHeightM(pylonX, z0) + 30;
-    const b1 = terrainHeightM(pylonX, z1) + 30;
-    [-5.5, 0, 5.5].forEach((xOff) => {
-      for (let i = 0; i < 950; i++) {
+  for (let s = 0; s < pylonZs.length - 1; s++) {
+    const z0 = pylonZs[s];
+    const z1 = pylonZs[s + 1];
+    const b0 = sampleGroundM(pylonX, z0).elevM + 28;
+    const b1 = sampleGroundM(pylonX, z1).elevM + 28;
+    [-2.8, 0, 2.8].forEach((xOff) => {
+      for (let i = 0; i < 1050; i++) {
         const u = rand();
-        const zM = z0 + (z1 - z0) * u;
-        const sag = Math.sin(u * Math.PI) * 5.2;
-        const yM = b0 + (b1 - b0) * u - sag + (rand() - 0.5) * 0.15;
-        pushPoint(pylonX + xOff + (rand() - 0.5) * 0.12, yM, zM, 14, 0.98);
+        const wz = z0 + (z1 - z0) * u;
+        const sagM = Math.sin(u * Math.PI) * 4.5;
+        const sagW = Math.sin(u * Math.PI) * 1.6;
+        pushPoint(
+          pylonX + xOff + (rand() - 0.5) * 0.08,
+          b0 + (b1 - b0) * u - sagM,
+          wz,
+          14,
+          0.98,
+          10.2 - sagW
+        );
       }
     });
   }
 
-  // 5. Lush Multi-Return Tree Canopies & Riparian Groves (remaining pts up to 220,000)
-  const treeCenters: Array<{ x: number; z: number; r: number; h: number }> = [];
-  for (let i = 0; i < 165; i++) {
-    const zM = (rand() - 0.5) * 224;
-    const cx = canalCenterX(zM);
-    const alongBank = i < 75;
-    const xM = alongBank
-      ? cx + (rand() > 0.5 ? 1 : -1) * (15 + rand() * 9)
-      : (rand() - 0.5) * 215;
-    // Skip bridge & building footprints
-    if (Math.abs(zM) < 9) continue;
-    if (Math.abs(xM - cx) < 13.5) continue;
-    const insideBld = bSpecs.some(
-      (b) => Math.abs(xM - b.x) < b.w * 0.68 && Math.abs(zM - b.z) < b.d * 0.68
-    );
-    if (insideBld) continue;
-
-    treeCenters.push({
-      x: xM,
-      z: zM,
-      r: 3.2 + rand() * 4.4,
-      h: 7.5 + rand() * 11.5,
-    });
-  }
-
+  // 4. Multi-Return Vegetation Canopies (fill remaining up to 220,000 pts)
   while (idx < N) {
-    const tr = treeCenters[idx % treeCenters.length];
-    const base = terrainHeightM(tr.x, tr.z);
-    // Volumetric spherical/ellipsoidal foliage point distribution
+    const tr = vegSeeds[idx % vegSeeds.length];
     const th = rand() * Math.PI * 2;
     const ph = Math.acos(2 * rand() - 1);
-    const rad = Math.cbrt(rand()) * tr.r;
+    const rad = Math.cbrt(rand()) * (2.2 * featureScale + 0.8);
     const px = tr.x + rad * Math.sin(ph) * Math.cos(th);
     const pz = tr.z + rad * Math.sin(ph) * Math.sin(th);
-    const py = base + tr.h * 0.58 + rad * Math.cos(ph) * 0.72;
-    pushPoint(px, py, pz, 5, 0.42 + rand() * 0.45);
+    const hM = 5.5 + (rad * Math.cos(ph) + 2) * 2.1;
+    pushPoint(px, tr.baseM + Math.max(1, hM), pz, 5, 0.42 + rand() * 0.45, 2.8 + rad * Math.cos(ph) * 0.7);
   }
 
-  // Shuffle points slightly via deterministic stride permutation so Point Budget slider thins uniformly!
-  // (Swap chunks deterministically so reducing drawRange from 220k -> 50k thins density evenly across the whole scene)
+  // Deterministic stride permutation so Point Budget slider thins uniformly
   const stride = 7919;
   const outPos = new Float32Array(N * 3);
   const outElevM = new Float32Array(N);
@@ -300,5 +278,7 @@ export function generateLidarPointCloud(): LidarCloudData {
     intensities: outInten,
     minElevM,
     maxElevM,
+    extentKm,
+    isLiveDem: useLive,
   };
 }

@@ -28,6 +28,7 @@ export interface EarthViewportProps {
   selectedSatId: string;
   onSelectSat: (id: string) => void;
   groundStation: GroundStation;
+  domainExtentKm: number;
   onMoveGroundStation: (latDeg: number, lonDeg: number) => void;
   onDiveToDigitalTwin: () => void;
   diveRequest: number;
@@ -126,6 +127,7 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
   selectedSatId,
   onSelectSat,
   groundStation,
+  domainExtentKm,
   onMoveGroundStation,
   onDiveToDigitalTwin,
   diveRequest,
@@ -140,6 +142,7 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
   const propsRef = useRef({
     selectedSatId,
     groundStation,
+    domainExtentKm,
     diveRequest,
     timeMultiplier,
     chaseCamLocked,
@@ -152,6 +155,7 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
   propsRef.current = {
     selectedSatId,
     groundStation,
+    domainExtentKm,
     diveRequest,
     timeMultiplier,
     chaseCamLocked,
@@ -379,6 +383,22 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
     );
     stationGroup.add(stationPulseRing);
 
+    // Dynamic AOI Bounding Box around active ground target (reflects domainExtentKm)
+    const aoiBoxLine = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+      ]),
+      new THREE.LineBasicMaterial({
+        color: '#34d399',
+        transparent: true,
+        opacity: 0.92,
+      })
+    );
+    scene.add(aoiBoxLine);
+
     // Active Ground Station LOS Laser Link Lines
     const losLines = new Map<string, THREE.Line>();
     SATELLITE_FLEET.forEach((sat) => {
@@ -513,6 +533,19 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
       const pNorm = pulsePhase / 1.4;
       stationPulseRing.scale.setScalar(1 + pNorm * 2.8);
       (stationPulseRing.material as THREE.MeshBasicMaterial).opacity = (1 - pNorm) * 0.85;
+
+      // Update dynamic AOI Bounding Box around target site based on domainExtentKm
+      const extKm = propsRef.current.domainExtentKm;
+      const latRad = (curStation.latDeg * Math.PI) / 180;
+      const dLat = (extKm / 2 / 111.32);
+      const dLon = (extKm / 2 / (111.32 * Math.max(0.2, Math.cos(latRad))));
+      const aoiPts = [
+        geodeticToThree(curStation.latDeg - dLat, curStation.lonDeg - dLon, 18),
+        geodeticToThree(curStation.latDeg - dLat, curStation.lonDeg + dLon, 18),
+        geodeticToThree(curStation.latDeg + dLat, curStation.lonDeg + dLon, 18),
+        geodeticToThree(curStation.latDeg + dLat, curStation.lonDeg - dLon, 18),
+      ];
+      aoiBoxLine.geometry.setFromPoints(aoiPts);
 
       // Propagate all satellites
       const stateMap = new Map<string, SatelliteState>();

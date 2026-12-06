@@ -1,27 +1,25 @@
 import * as THREE from 'three';
+import type { RealTerrainPatch } from './demSampler';
 import { latLonToUtm, localMetersToLatLon } from './geodesy';
 import { fbm2D, seededRandom } from './noise';
 
-// World Scale: 1 Three.js unit = 10 meters. Domain: 140 x 140 units = 1400m x 1400m
 export const TWIN_WORLD_SIZE = 140;
-export const METERS_PER_UNIT = 10;
-export const BASE_NILE_ELEV_M = 18.0; // Nile water level ASL in Greater Cairo (~18m)
 
 export type LandUseClass =
   | 'Mixed-Use Commercial'
   | 'Residential High-Rise'
   | 'Civic / Smart Hub'
   | 'Solar Utility'
-  | 'Riverside Hospitality';
+  | 'Campus / Institutional';
 
 export interface TwinBuilding {
   id: string;
   name: string;
   landUse: LandUseClass;
-  x: number; // world units
-  z: number; // world units
-  w: number; // world units
-  d: number; // world units
+  x: number;
+  z: number;
+  w: number;
+  d: number;
   heightUnits: number;
   baseElevUnits: number;
   heightM: number;
@@ -42,7 +40,11 @@ export interface TwinBuilding {
 export interface TwinSensor {
   id: string;
   name: string;
-  sensorKind: 'Air Quality PM2.5' | 'Nile Hydrometer' | 'InSAR Reflector' | 'Solar Pyranometer';
+  sensorKind:
+    | 'Air Quality PM2.5'
+    | 'Hydro Gauge'
+    | 'InSAR Reflector'
+    | 'Solar Pyranometer';
   x: number;
   y: number;
   z: number;
@@ -74,128 +76,150 @@ export type SelectedTwinFeature =
   | { kind: 'SENSOR'; data: TwinSensor }
   | { kind: 'PARCEL'; data: TwinParcel };
 
+export interface DigitalTwinSceneData {
+  originLat: number;
+  originLon: number;
+  extentKm: number;
+  metersPerUnit: number;
+  baseDatumM: number;
+  isLiveDem: boolean;
+  terrainTexture: THREE.DataTexture | null;
+  sampleDemMeters: (x: number, z: number) => number;
+  metersToUnits: (m: number) => number;
+  buildings: TwinBuilding[];
+  parcels: TwinParcel[];
+  sensors: TwinSensor[];
+  contourVertices: number[];
+}
+
 export function nileCenterX(z: number): number {
   return 16 + Math.sin(z * 0.032) * 8.5 + Math.cos(z * 0.015) * 3.0;
 }
 
-/**
- * Returns DEM ground height in meters ASL (relative to 18m Nile datum).
- */
-export function sampleDemMeters(x: number, z: number): number {
-  const rx = nileCenterX(z);
-  const distRiver = Math.abs(x - rx);
+export function generateDigitalTwinSceneData(
+  originLat: number,
+  originLon: number,
+  extentKm: number,
+  realPatch: RealTerrainPatch | null
+): DigitalTwinSceneData {
+  const rand = seededRandom(3636);
+  const metersPerUnit = (extentKm * 1000) / TWIN_WORLD_SIZE;
+  const useLive = Boolean(realPatch && realPatch.isLiveData);
 
-  // River trough (~8.5 units half-width = 85m half-width -> 170m river)
-  if (distRiver < 8.5) {
-    const t = distRiver / 8.5;
-    return BASE_NILE_ELEV_M - 3.2 * (1 - t * t);
+  const baseDatumM = useLive && realPatch ? realPatch.minElevM : 18.0;
+  const reliefSpanM = useLive && realPatch ? Math.max(18, realPatch.maxElevM - realPatch.minElevM) : 24;
+  // Adaptive vertical exaggeration so mountains & flat deltas both read clearly
+  const unitsPerMeter = Math.min(0.28, 22 / reliefSpanM);
+
+  const metersToUnits = (m: number): number => (m - baseDatumM) * unitsPerMeter;
+
+  const sampleDemMeters = (x: number, z: number): number => {
+    if (useLive && realPatch) {
+      const u = Math.max(0, Math.min(1, x / TWIN_WORLD_SIZE + 0.5));
+      const v = Math.max(0, Math.min(1, z / TWIN_WORLD_SIZE + 0.5));
+      return realPatch.sampleElevNorm(u, v);
+    }
+    const rx = nileCenterX(z);
+    const distRiver = Math.abs(x - rx);
+    if (distRiver < 8.5) {
+      const t = distRiver / 8.5;
+      return 18.0 - 3.2 * (1 - t * t);
+    }
+    const bankDist = distRiver - 8.5;
+    const floodplain = Math.min(7.5, bankDist * 0.16);
+    const plateau = x < -26 ? Math.pow((-26 - x) / 44, 1.45) * 18.0 : 0;
+    const micro = fbm2D(x * 0.035 + 4.1, z * 0.035 + 2.3, 4, 2.0, 0.5, 222) * 3.8;
+    return 19.2 + floodplain + plateau + micro;
+  };
+
+  const isWaterCell = (x: number, z: number): boolean => {
+    if (useLive && realPatch) {
+      const u = Math.max(0, Math.min(1, x / TWIN_WORLD_SIZE + 0.5));
+      const v = Math.max(0, Math.min(1, z / TWIN_WORLD_SIZE + 0.5));
+      const [r, g, b] = realPatch.sampleRgbNorm(u, v);
+      const lum = (r + g + b) / 3;
+      return lum < 70 && b >= r - 2 && (b > r + 4 || lum < 40);
+    }
+    return Math.abs(x - nileCenterX(z)) < 11.5;
+  };
+
+  // Build crisp 256x256 RGB DataTexture from real Esri satellite imagery
+  let terrainTexture: THREE.DataTexture | null = null;
+  if (useLive && realPatch) {
+    const S = realPatch.gridSize;
+    const rgba = new Uint8Array(S * S * 4);
+    for (let i = 0; i < S * S; i++) {
+      rgba[i * 4] = realPatch.opticalRgb[i * 3];
+      rgba[i * 4 + 1] = realPatch.opticalRgb[i * 3 + 1];
+      rgba[i * 4 + 2] = realPatch.opticalRgb[i * 3 + 2];
+      rgba[i * 4 + 3] = 255;
+    }
+    terrainTexture = new THREE.DataTexture(rgba, S, S, THREE.RGBAFormat);
+    terrainTexture.colorSpace = THREE.SRGBColorSpace;
+    terrainTexture.magFilter = THREE.LinearFilter;
+    terrainTexture.minFilter = THREE.LinearFilter;
+    terrainTexture.needsUpdate = true;
   }
 
-  // Gentle floodplain rising toward Giza plateau on west (-X) and Mokattam/East bank (+X)
-  const bankDist = distRiver - 8.5;
-  const floodplain = Math.min(7.5, bankDist * 0.16);
-  const plateau = x < -26 ? Math.pow((-26 - x) / 44, 1.45) * 18.0 : 0;
-  const micro = fbm2D(x * 0.035 + 4.1, z * 0.035 + 2.3, 4, 2.0, 0.5, 222) * 3.8;
-
-  return BASE_NILE_ELEV_M + 1.2 + floodplain + plateau + micro;
-}
-
-export function metersToUnits(m: number): number {
-  return (m - BASE_NILE_ELEV_M) / METERS_PER_UNIT;
-}
-
-export function unitsToMeters(u: number): number {
-  return BASE_NILE_ELEV_M + u * METERS_PER_UNIT;
-}
-
-export function generateDigitalTwinSceneData(originLat: number, originLon: number) {
-  const rand = seededRandom(3636);
-
-  // 1. Buildings (168 procedural LoD2 buildings across West & East banks)
+  // 1. Buildings (up to 165 LoD2 procedural buildings scaled cleanly to extent)
   const buildings: TwinBuilding[] = [];
-  const landUses: LandUseClass[] = [
-    'Mixed-Use Commercial',
-    'Residential High-Rise',
-    'Civic / Smart Hub',
-    'Solar Utility',
-    'Riverside Hospitality',
-  ];
-
+  const scaleFactor = Math.max(0.45, Math.min(1.15, 16 / Math.max(4, extentKm)));
   let bIdx = 1;
-  // Structured city grid candidate slots on both banks
-  for (let gx = -60; gx <= 60; gx += 7.8) {
-    for (let gz = -60; gz <= 60; gz += 7.8) {
-      const x = gx + (rand() - 0.5) * 1.8;
-      const z = gz + (rand() - 0.5) * 1.8;
 
-      const rx = nileCenterX(z);
-      const distRiver = Math.abs(x - rx);
-      // Skip river channel, riverside parks, and bridge corridors
-      if (distRiver < 13.5) continue;
-      if (Math.abs(z + 18) < 4.5 || Math.abs(z - 22) < 4.5) continue;
-      if (Math.abs(x) < 3.5 && Math.abs(z) < 5) continue;
-      // Keep ~78% density for realistic streets & plazas
-      if (rand() < 0.22) continue;
-      if (buildings.length >= 175) break;
+  for (let gx = -56; gx <= 56; gx += 8.0) {
+    for (let gz = -56; gz <= 56; gz += 8.0) {
+      const x = gx + (rand() - 0.5) * 2.0;
+      const z = gz + (rand() - 0.5) * 2.0;
+
+      if (isWaterCell(x, z)) continue;
+      if (Math.abs(z + 18) < 4.2 || Math.abs(z - 22) < 4.2) continue;
+      if (rand() < 0.28) continue;
+      if (buildings.length >= 165) break;
 
       const baseElevM = sampleDemMeters(x, z);
       const baseElevUnits = metersToUnits(baseElevM);
 
-      const isWaterfront = distRiver < 24;
-      const isCommercialCore = x < -4 && x > -34 && Math.abs(z) < 28;
-      const landUse: LandUseClass = isWaterfront
-        ? rand() > 0.45
-          ? 'Riverside Hospitality'
-          : 'Mixed-Use Commercial'
-        : isCommercialCore
-          ? rand() > 0.35
-            ? 'Mixed-Use Commercial'
-            : 'Civic / Smart Hub'
+      const nearCenter = Math.hypot(x, z) < 22;
+      const landUse: LandUseClass = nearCenter
+        ? rand() > 0.4
+          ? 'Campus / Institutional'
+          : 'Civic / Smart Hub'
+        : rand() > 0.65
+          ? 'Mixed-Use Commercial'
           : rand() > 0.85
             ? 'Solar Utility'
             : 'Residential High-Rise';
 
-      const w = 2.6 + rand() * 2.8;
-      const d = 2.6 + rand() * 2.8;
+      const w = (2.4 + rand() * 2.4) * scaleFactor;
+      const d = (2.4 + rand() * 2.4) * scaleFactor;
       const heightM =
         landUse === 'Mixed-Use Commercial'
-          ? 28 + rand() * 64
-          : landUse === 'Riverside Hospitality'
-            ? 24 + rand() * 48
+          ? 28 + rand() * 58
+          : landUse === 'Campus / Institutional'
+            ? 18 + rand() * 26
             : landUse === 'Civic / Smart Hub'
-              ? 18 + rand() * 32
+              ? 20 + rand() * 30
               : landUse === 'Solar Utility'
-                ? 9 + rand() * 11
-                : 16 + rand() * 34;
+                ? 10 + rand() * 10
+                : 16 + rand() * 32;
 
-      const heightUnits = heightM / METERS_PER_UNIT;
-      const footprintAreaM2 = Math.round(w * METERS_PER_UNIT * (d * METERS_PER_UNIT));
-      const hasSolarRoof = landUse === 'Solar Utility' || rand() > 0.52;
+      const heightUnits = Math.max(1.2, (heightM / 18) * 2.2 * scaleFactor);
+      const footprintAreaM2 = Math.round(w * metersPerUnit * (d * metersPerUnit));
+      const hasSolarRoof = landUse === 'Solar Utility' || rand() > 0.48;
       const solarPotentialMWhYr = Math.round(footprintAreaM2 * (hasSolarRoof ? 0.31 : 0.22));
-      const insarSubsidenceMmYr = Number((-0.4 - rand() * 5.8 - (isWaterfront ? 2.1 : 0)).toFixed(2));
-
-      const colorHex =
-        landUse === 'Mixed-Use Commercial'
-          ? '#64748b'
-          : landUse === 'Riverside Hospitality'
-            ? '#7c8ea6'
-            : landUse === 'Civic / Smart Hub'
-              ? '#475569'
-              : landUse === 'Solar Utility'
-                ? '#334155'
-                : '#526074';
+      const insarSubsidenceMmYr = Number((-0.4 - rand() * 5.2).toFixed(2));
 
       const { latDeg, lonDeg } = localMetersToLatLon(
         originLat,
         originLon,
-        x * METERS_PER_UNIT,
-        -z * METERS_PER_UNIT
+        x * metersPerUnit,
+        -z * metersPerUnit
       );
       const utm = latLonToUtm(latDeg, lonDeg);
 
       buildings.push({
-        id: `BLD-GIZ-${String(bIdx++).padStart(4, '0')}`,
-        name: `${landUse.split(' ')[0]} Tower #${bIdx - 1}`,
+        id: `BLD-${utm.zone}${utm.hemisphere}-${String(bIdx++).padStart(4, '0')}`,
+        name: `${landUse.split(' ')[0]} Block #${bIdx - 1}`,
         landUse,
         x,
         z,
@@ -209,10 +233,10 @@ export function generateDigitalTwinSceneData(originLat: number, originLon: numbe
         footprintAreaM2,
         insarSubsidenceMmYr,
         solarPotentialMWhYr,
-        populationEst: Math.round((footprintAreaM2 * (heightM / 3.4)) / 42),
+        populationEst: Math.round((footprintAreaM2 * (heightM / 3.4)) / 48),
         hasSolarRoof,
-        hasCrown: heightM > 48,
-        colorHex,
+        hasCrown: heightM > 46,
+        colorHex: '#f1f5f9',
         latDeg,
         lonDeg,
         utmFormatted: utm.formatted,
@@ -221,104 +245,61 @@ export function generateDigitalTwinSceneData(originLat: number, originLon: numbe
   }
 
   // 2. Zoning Parcels
-  const parcels: TwinParcel[] = [
-    {
-      id: 'PCL-Z01',
-      name: 'Nile West Corniche Park',
-      landUse: 'Green Parkland',
-      x: 4.5,
-      z: 2.0,
-      w: 11,
-      d: 44,
-      y: 0.25,
-      colorHex: '#10b981',
-      areaM2: 48400,
-    },
-    {
-      id: 'PCL-Z02',
-      name: 'Giza Smart Financial District',
-      landUse: 'Mixed-Use Commercial',
-      x: -20,
-      z: 0,
-      w: 24,
-      d: 34,
-      y: 0.4,
-      colorHex: '#38bdf8',
-      areaM2: 81600,
-    },
-    {
-      id: 'PCL-Z03',
-      name: 'East Bank Diplomatic Sector',
-      landUse: 'Civic / Smart Hub',
-      x: 42,
-      z: -6,
-      w: 24,
-      d: 32,
-      y: 0.45,
-      colorHex: '#a78bfa',
-      areaM2: 76800,
-    },
-    {
-      id: 'PCL-Z04',
-      name: 'Solar Microgrid Reserve',
-      landUse: 'Solar Utility',
-      x: -46,
-      z: 24,
-      w: 22,
-      d: 26,
-      y: 0.9,
-      colorHex: '#fbbf24',
-      areaM2: 57200,
-    },
-  ].map((p) => {
+  const parcelSpecs = [
+    { id: 'PCL-Z01', name: 'Central Smart Campus Sector', landUse: 'Campus / Institutional', x: 0, z: 0, w: 22, d: 22, colorHex: '#059669' },
+    { id: 'PCL-Z02', name: 'Commercial Geo-Tech Corridor', landUse: 'Mixed-Use Commercial', x: -26, z: -8, w: 24, d: 30, colorHex: '#2563eb' },
+    { id: 'PCL-Z03', name: 'Urban Green Buffer', landUse: 'Green Parkland', x: 26, z: 10, w: 20, d: 34, colorHex: '#10b981' },
+    { id: 'PCL-Z04', name: 'Solar Microgrid Reserve', landUse: 'Solar Utility', x: -44, z: 26, w: 20, d: 24, colorHex: '#d97706' },
+  ];
+  const parcels: TwinParcel[] = parcelSpecs.map((p) => {
     const { latDeg, lonDeg } = localMetersToLatLon(
       originLat,
       originLon,
-      p.x * METERS_PER_UNIT,
-      -p.z * METERS_PER_UNIT
+      p.x * metersPerUnit,
+      -p.z * metersPerUnit
     );
     const utm = latLonToUtm(latDeg, lonDeg);
     return {
       ...p,
       landUse: p.landUse as LandUseClass | 'Green Parkland',
-      y: metersToUnits(sampleDemMeters(p.x, p.z)) + 0.06,
+      y: metersToUnits(sampleDemMeters(p.x, p.z)) + 0.09,
+      areaM2: Math.round(p.w * metersPerUnit * (p.d * metersPerUnit)),
       latDeg,
       lonDeg,
       utmFormatted: utm.formatted,
     };
   });
 
-  // 3. 18 Live IoT Environmental & Structural Sensors
+  // 3. 18 Live IoT Environmental Sensors
   const sensorKinds: TwinSensor['sensorKind'][] = [
     'Air Quality PM2.5',
-    'Nile Hydrometer',
+    'Hydro Gauge',
     'InSAR Reflector',
     'Solar Pyranometer',
   ];
   const sensors: TwinSensor[] = Array.from({ length: 18 }).map((_, idx) => {
-    const isHydro = idx % 4 === 1;
-    const z = -52 + idx * 6.2;
-    const x = isHydro ? nileCenterX(z) + (idx % 2 === 0 ? -7.5 : 7.5) : -44 + ((idx * 19) % 88);
+    const z = -50 + idx * 5.8;
+    const x = -42 + ((idx * 23) % 84);
     const elevM = sampleDemMeters(x, z);
     const { latDeg, lonDeg } = localMetersToLatLon(
       originLat,
       originLon,
-      x * METERS_PER_UNIT,
-      -z * METERS_PER_UNIT
+      x * metersPerUnit,
+      -z * metersPerUnit
     );
     const utm = latLonToUtm(latDeg, lonDeg);
     const kind = sensorKinds[idx % 4];
     const reading =
       kind === 'Air Quality PM2.5'
-        ? `${(18 + rand() * 24).toFixed(1)} µg/m³`
-        : kind === 'Nile Hydrometer'
-          ? `${(BASE_NILE_ELEV_M + rand() * 0.4).toFixed(2)} m ASL`
+        ? `${(18 + rand() * 22).toFixed(1)} µg/m³`
+        : kind === 'Hydro Gauge'
+          ? `${elevM.toFixed(1)} m ASL`
           : kind === 'InSAR Reflector'
-            ? `${(-1.2 - rand() * 3.4).toFixed(2)} mm/yr`
-            : `${Math.round(780 + rand() * 190)} W/m²`;
+            ? `${(-1.1 - rand() * 3.1).toFixed(2)} mm/yr`
+            : `${Math.round(790 + rand() * 180)} W/m²`;
 
     return {
-      id: `SNS-NILE-${String(idx + 1).padStart(2, '0')}`,
+      id: `SNS-${String(idx + 1).padStart(2, '0')}`,
       name: `${kind} Node #${idx + 1}`,
       sensorKind: kind,
       x,
@@ -332,11 +313,11 @@ export function generateDigitalTwinSceneData(originLat: number, originLon: numbe
     };
   });
 
-  // 4. Elevation Contours (2.0m interval line segments across DEM)
+  // 4. Elevation Contours
   const contourVertices: number[] = [];
   const step = 2.0;
   const half = TWIN_WORLD_SIZE / 2;
-  const elevInterval = 2.5; // meters
+  const elevInterval = Math.max(2.0, reliefSpanM / 12);
   for (let gz = -half; gz < half - step; gz += step) {
     for (let gx = -half; gx < half - step; gx += step) {
       const h00 = sampleDemMeters(gx, gz);
@@ -346,30 +327,43 @@ export function generateDigitalTwinSceneData(originLat: number, originLon: numbe
       if ((h00 < level && h10 >= level) || (h10 < level && h00 >= level)) {
         const t = (level - h00) / (h10 - h00 || 0.001);
         const cx = gx + t * step;
-        const cy = metersToUnits(level) + 0.05;
+        const cy = metersToUnits(level) + 0.06;
         contourVertices.push(cx, cy, gz, cx + 0.55, cy, gz + 0.55);
       }
       if ((h00 < level && h01 >= level) || (h01 < level && h00 >= level)) {
         const t = (level - h00) / (h01 - h00 || 0.001);
         const cz = gz + t * step;
-        const cy = metersToUnits(level) + 0.05;
+        const cy = metersToUnits(level) + 0.06;
         contourVertices.push(gx, cy, cz, gx + 0.55, cy, cz + 0.55);
       }
     }
   }
 
-  void landUses;
-  return { buildings, parcels, sensors, contourVertices };
+  return {
+    originLat,
+    originLon,
+    extentKm,
+    metersPerUnit,
+    baseDatumM,
+    isLiveDem: useLive,
+    terrainTexture,
+    sampleDemMeters,
+    metersToUnits,
+    buildings,
+    parcels,
+    sensors,
+    contourVertices,
+  };
 }
 
 /**
- * Ray-marches a 360-degree radial Viewshed Dome from an observer point against DEM & buildings.
+ * Ray-marches a 360-degree radial Viewshed Dome against site DEM & buildings.
  */
 export function buildViewshedGeometry(
   obsX: number,
   obsYUnits: number,
   obsZ: number,
-  buildings: TwinBuilding[],
+  twinData: DigitalTwinSceneData,
   radiusUnits = 34
 ): { geometry: THREE.BufferGeometry; visiblePct: number } {
   const numRays = 144;
@@ -380,8 +374,7 @@ export function buildViewshedGeometry(
   let visibleSamples = 0;
   let totalSamples = 0;
 
-  // Pre-filter nearby buildings for ultra-fast ray marching (<2ms)
-  const nearBuildings = buildings.filter(
+  const nearBuildings = twinData.buildings.filter(
     (b) => Math.hypot(b.x - obsX, b.z - obsZ) <= radiusUnits + 6
   );
 
@@ -401,7 +394,7 @@ export function buildViewshedGeometry(
       const px = obsX + cos0 * d1;
       const pz = obsZ + sin0 * d1;
 
-      let groundY = metersToUnits(sampleDemMeters(px, pz));
+      const groundY = twinData.metersToUnits(twinData.sampleDemMeters(px, pz));
       let hitTop = groundY;
 
       for (let bi = 0; bi < nearBuildings.length; bi++) {
@@ -422,7 +415,7 @@ export function buildViewshedGeometry(
       totalSamples++;
       if (isVisible) visibleSamples++;
 
-      const yQuad = groundY + 0.11;
+      const yQuad = groundY + 0.14;
       const p00 = [obsX + cos0 * d0, yQuad, obsZ + sin0 * d0];
       const p10 = [obsX + cos0 * d1, yQuad, obsZ + sin0 * d1];
       const p01 = [obsX + cos1 * d0, yQuad, obsZ + sin1 * d0];

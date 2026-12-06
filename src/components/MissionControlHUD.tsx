@@ -26,6 +26,7 @@ export interface MissionControlHUDProps {
   selectedSatId: string;
   onSelectSat: (id: string) => void;
   groundStation: GroundStation;
+  domainExtentKm: number;
   onResetGroundStation: () => void;
   onDiveToDigitalTwin: () => void;
   passPrediction: PassPrediction | null;
@@ -73,6 +74,7 @@ export const MissionControlHUD: React.FC<MissionControlHUDProps> = ({
   selectedSatId,
   onSelectSat,
   groundStation,
+  domainExtentKm,
   onResetGroundStation,
   onDiveToDigitalTwin,
   passPrediction,
@@ -366,21 +368,28 @@ export const MissionControlHUD: React.FC<MissionControlHUDProps> = ({
               </span>
               <button
                 onClick={onResetGroundStation}
-                title="Reset Ground Station to Giza / Cairo"
+                title="Reset Ground Target to BWCP Obour Campus"
                 className="studio-subcard flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition hover:border-blue-400"
               >
                 <RotateCcw className="h-2.5 w-2.5" />
-                GIZA
+                OBOUR
               </button>
             </div>
 
             <div className="mt-2 flex items-center justify-between text-xs">
-              <span className="font-bold text-blue-700 dark:text-sky-300">
+              <span className="max-w-[165px] truncate font-bold text-blue-700 dark:text-sky-300">
                 {groundStation.name}
               </span>
               <span className="font-mono-tabular text-[10px] opacity-75">
                 {formatCoord(groundStation.latDeg, 'N', 'S')},{' '}
                 {formatCoord(groundStation.lonDeg, 'E', 'W')}
+              </span>
+            </div>
+
+            <div className="font-mono-tabular mt-1 flex items-center justify-between text-[10px] text-emerald-700 dark:text-emerald-300">
+              <span>TARGET AOI BOX:</span>
+              <span className="font-bold">
+                {domainExtentKm} × {domainExtentKm} km ({(domainExtentKm * domainExtentKm).toLocaleString()} km²)
               </span>
             </div>
 

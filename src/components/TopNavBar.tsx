@@ -7,6 +7,7 @@ import {
   EyeOff,
   Globe,
   Layers,
+  Map as MapIcon,
   Moon,
   Presentation,
   Radar,
@@ -42,6 +43,7 @@ const ICONS: Record<WorkspaceId, React.ReactNode> = {
   MULTI_SENSOR_RS: <Cpu className="h-3.5 w-3.5" />,
   LIDAR_LAB: <Layers className="h-3.5 w-3.5" />,
   DIGITAL_TWIN: <Box className="h-3.5 w-3.5" />,
+  GLOBAL_EO_LAB: <MapIcon className="h-3.5 w-3.5" />,
 };
 
 export const TopNavBar: React.FC<TopNavBarProps> = ({
@@ -100,19 +102,19 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           <Radar className="h-4 w-4" />
         </div>
         <div className="leading-tight">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-mono-tabular text-xs font-bold tracking-[0.12em]">
-              GEONILE TWIN // Integrated Geomatics &amp; GeoAI
+              GEONILE TWIN // Benha University × Wuhan University
             </span>
             <span
               dir="rtl"
               className={`font-arabic hidden rounded border px-2 py-0.5 text-[10px] font-bold xl:inline-block ${
                 isDay
-                  ? 'border-emerald-500/30 bg-emerald-50 text-emerald-700'
+                  ? 'border-emerald-500/35 bg-emerald-50 text-emerald-800'
                   : 'border-sky-500/30 bg-sky-500/10 text-sky-300'
               }`}
             >
-              منصة جيو-نايل للتوأم الرقمي والجيوماتكس الذكية
+              كلية بنها-ووهان للدراسات العليا (فرع العبور) — قسم الجيوماتكس (نظم المعلومات الجغرافية والاستشعار عن بُعد)
             </span>
           </div>
           <div
@@ -125,7 +127,9 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               60 FPS WEBGL
             </span>
             <span className="opacity-40">|</span>
-            <span className="truncate max-w-[340px]">{activeCoordsLabel}</span>
+            <span className="truncate font-semibold text-blue-700 dark:text-sky-300 max-w-[440px]">
+              {activeCoordsLabel}
+            </span>
           </div>
         </div>
       </div>
@@ -145,7 +149,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
               key={tab.id}
               onClick={() => onSwitchWorkspace(tab.id)}
               title={`${tab.shortTitle} — ${tab.arabicLabel}`}
-              className={`font-mono-tabular flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-semibold tracking-wider transition ${
+              className={`font-mono-tabular flex items-center gap-1 rounded-md px-2 py-1 text-[10.5px] font-semibold tracking-wide transition ${
                 active
                   ? isDay
                     ? 'bg-blue-600 text-white shadow-sm'
@@ -193,7 +197,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           }`}
         >
           <BookOpen className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
-          <span className="hidden lg:inline">DOCS &amp; CREDITS</span>
+          <span className="hidden lg:inline">SYSTEM GUIDE</span>
         </button>
 
         <button

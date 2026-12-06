@@ -28,10 +28,10 @@ export interface GroundStation {
 }
 
 export const DEFAULT_GROUND_STATION: GroundStation = {
-  name: 'GIZA / CAIRO STATION',
-  latDeg: 30.0131,
-  lonDeg: 31.2089,
-  altKm: 0.05,
+  name: 'BWCP OBOUR CAMPUS',
+  latDeg: 30.243596,
+  lonDeg: 31.457825,
+  altKm: 0.08,
 };
 
 export interface SatelliteState {

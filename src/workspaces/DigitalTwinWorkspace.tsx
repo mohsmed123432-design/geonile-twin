@@ -15,24 +15,23 @@ import {
   Zap,
 } from 'lucide-react';
 import { orbitalAudio } from '../lib/audio';
+import type { RealTerrainPatch } from '../lib/demSampler';
 import {
-  BASE_NILE_ELEV_M,
   buildViewshedGeometry,
   generateDigitalTwinSceneData,
-  METERS_PER_UNIT,
-  metersToUnits,
   nileCenterX,
-  sampleDemMeters,
   type SelectedTwinFeature,
   TWIN_WORLD_SIZE,
 } from '../lib/digitalTwinData';
 import { formatLatLon, latLonToUtm } from '../lib/geodesy';
 import { fbm2D, seededRandom } from '../lib/noise';
-import type { GroundStation } from '../lib/orbital';
-import type { ThemeMode } from '../types/workspace';
+import type { ActiveLocation, ThemeMode } from '../types/workspace';
 
 export interface DigitalTwinWorkspaceProps {
-  groundStation: GroundStation;
+  activeLocation: ActiveLocation;
+  domainExtentKm: number;
+  realPatch: RealTerrainPatch | null;
+  patchLoading: boolean;
   hudHidden: boolean;
   theme: ThemeMode;
 }
@@ -182,7 +181,10 @@ const SKY_FRAG = /* glsl */ `
 `;
 
 export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
-  groundStation,
+  activeLocation,
+  domainExtentKm,
+  realPatch,
+  patchLoading,
   hudHidden,
   theme,
 }) => {
@@ -190,14 +192,20 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
   const isDay = theme === 'day';
 
   const twinData = useMemo(
-    () => generateDigitalTwinSceneData(groundStation.latDeg, groundStation.lonDeg),
-    [groundStation.latDeg, groundStation.lonDeg]
+    () =>
+      generateDigitalTwinSceneData(
+        activeLocation.lat,
+        activeLocation.lon,
+        domainExtentKm,
+        realPatch
+      ),
+    [activeLocation.lat, activeLocation.lon, domainExtentKm, realPatch]
   );
 
   const [layers, setLayers] = useState<Record<LayerKey, LayerState>>({
     buildings: { label: '3D Buildings (LoD2 PBR)', visible: true, opacity: 1.0, color: '#64748b' },
     contours: { label: 'Terrain Elevation Contours', visible: true, opacity: 0.72, color: '#0284c7' },
-    hydrology: { label: 'Hydrology & Nile Channel', visible: true, opacity: 0.9, color: '#0369a1' },
+    hydrology: { label: 'Hydrology & Flood Plane', visible: true, opacity: 0.85, color: '#0369a1' },
     roads: { label: 'Road & Transit Network', visible: true, opacity: 0.96, color: '#475569' },
     utilities: { label: 'Subsurface Utilities (Water/Power)', visible: false, opacity: 0.9, color: '#d97706' },
     parcels: { label: 'Land-Use Zoning Parcels', visible: true, opacity: 0.42, color: '#059669' },
@@ -211,6 +219,14 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     kind: 'BUILDING',
     data: twinData.buildings[0],
   }));
+
+  useEffect(() => {
+    if (twinData.buildings[0]) {
+      setSelectedFeature({ kind: 'BUILDING', data: twinData.buildings[0] });
+    }
+    setMeasureData(null);
+    setViewshedStats(null);
+  }, [twinData]);
   const [measureData, setMeasureData] = useState<MeasureReadout | null>(null);
   const [viewshedStats, setViewshedStats] = useState<{
     observerName: string;
@@ -218,7 +234,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
   } | null>(null);
 
   const floodStats = useMemo(() => {
-    const waterElevM = BASE_NILE_ELEV_M + floodMeters;
+    const waterElevM = twinData.baseDatumM + floodMeters;
     const affected = twinData.buildings.filter((b) => b.baseElevM < waterElevM);
     const submergedAreaM2 = affected.reduce((acc, b) => acc + b.footprintAreaM2, 0);
     const affectedPop = affected.reduce((acc, b) => acc + b.populationEst, 0);
@@ -234,14 +250,15 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       riskIndex,
       affectedIds: new Set(affected.map((b) => b.id)),
     };
-  }, [floodMeters, twinData.buildings]);
+  }, [floodMeters, twinData.baseDatumM, twinData.buildings]);
 
   const solarAngles = useMemo(() => {
     const norm = (sunHour - 5.5) / 13.0;
-    const elevDeg = Math.max(5, Math.sin(norm * Math.PI) * 74);
-    const azDeg = 80 + norm * 200;
+    const latFactor = Math.cos((activeLocation.lat * Math.PI) / 180);
+    const elevDeg = Math.max(5, Math.sin(norm * Math.PI) * (62 + latFactor * 22));
+    const azDeg = (activeLocation.lat >= 0 ? 80 + norm * 200 : 100 - norm * 200 + 360) % 360;
     return { elevDeg, azDeg, norm };
-  }, [sunHour]);
+  }, [sunHour, activeLocation.lat]);
 
   const stateRef = useRef({
     layers,
@@ -332,7 +349,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     sunLight.shadow.bias = -0.0005;
     scene.add(sunLight);
 
-    // 1. Sunlit DEM Terrain Mesh (natural Nile fertile greens, sandstone Giza plateau, asphalt urban ground)
+    // 1. Sunlit DEM Terrain Mesh (real Esri satellite drape when available, or vertex-colored fallback)
     const segs = 128;
     const terrainGeo = new THREE.PlaneGeometry(TWIN_WORLD_SIZE, TWIN_WORLD_SIZE, segs, segs);
     terrainGeo.rotateX(-Math.PI / 2);
@@ -342,26 +359,33 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     for (let i = 0; i < tPos.count; i++) {
       const wx = tPos.getX(i);
       const wz = tPos.getZ(i);
-      const elevM = sampleDemMeters(wx, wz);
-      tPos.setY(i, metersToUnits(elevM));
+      const elevM = twinData.sampleDemMeters(wx, wz);
+      tPos.setY(i, twinData.metersToUnits(elevM));
 
-      const rx = nileCenterX(wz);
-      const dRiv = Math.abs(wx - rx);
-      let c = new THREE.Color('#cbd5e1');
-      if (dRiv < 8.6) c.set('#334155');
-      else if (dRiv < 13.0) c.set('#3f7d4c'); // lush green Nile riverbank
-      else if (wx < -28) c.set('#c4a982'); // sunlit Giza sandstone plateau
-      else c.set('#94a3b8'); // crisp daylight urban base
+      if (twinData.terrainTexture) {
+        tCols[i * 3] = 1;
+        tCols[i * 3 + 1] = 1;
+        tCols[i * 3 + 2] = 1;
+      } else {
+        const rx = nileCenterX(wz);
+        const dRiv = Math.abs(wx - rx);
+        let c = new THREE.Color('#cbd5e1');
+        if (dRiv < 8.6) c.set('#334155');
+        else if (dRiv < 13.0) c.set('#3f7d4c');
+        else if (wx < -28) c.set('#c4a982');
+        else c.set('#94a3b8');
 
-      tCols[i * 3] = c.r;
-      tCols[i * 3 + 1] = c.g;
-      tCols[i * 3 + 2] = c.b;
+        tCols[i * 3] = c.r;
+        tCols[i * 3 + 1] = c.g;
+        tCols[i * 3 + 2] = c.b;
+      }
     }
     terrainGeo.setAttribute('color', new THREE.BufferAttribute(tCols, 3));
     terrainGeo.computeVertexNormals();
 
     const terrainMat = new THREE.MeshStandardMaterial({
-      vertexColors: true,
+      vertexColors: !twinData.terrainTexture,
+      map: twinData.terrainTexture ?? undefined,
       roughness: 0.9,
       metalness: 0.04,
       transparent: true,
@@ -445,7 +469,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     });
     [-32, -16, 40].forEach((ax) => {
       for (let gz = -64; gz < 64; gz += 8) {
-        const y0 = metersToUnits(sampleDemMeters(ax, gz));
+        const y0 = twinData.metersToUnits(twinData.sampleDemMeters(ax, gz));
         const seg = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.08, 8.2), roadMat);
         seg.position.set(ax, y0 + 0.04, gz + 4);
         seg.receiveShadow = true;
@@ -599,7 +623,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       const side = i % 2 === 0 ? -1 : 1;
       const rx = nileCenterX(z);
       const x = rx + side * (9.5 + rand() * 3.2);
-      const y = metersToUnits(sampleDemMeters(x, z));
+      const y = twinData.metersToUnits(twinData.sampleDemMeters(x, z));
       const sc = 0.8 + rand() * 0.75;
 
       dummy.position.set(x, y + 0.25 * sc, z);
@@ -678,7 +702,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
         viewshedMesh.geometry.dispose();
         (viewshedMesh.material as THREE.Material).dispose();
       }
-      const res = buildViewshedGeometry(ox, oy + 0.25, oz, twinData.buildings, 36);
+      const res = buildViewshedGeometry(ox, oy + 0.25, oz, twinData, 36);
       viewshedMesh = new THREE.Mesh(
         res.geometry,
         new THREE.MeshBasicMaterial({
@@ -760,9 +784,9 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
             measureLine.visible = true;
             measureLine.geometry.setFromPoints([p1, p2]);
 
-            const dx = (p2.x - p1.x) * METERS_PER_UNIT;
-            const dz = (p2.z - p1.z) * METERS_PER_UNIT;
-            const dy = (p2.y - p1.y) * METERS_PER_UNIT;
+            const dx = (p2.x - p1.x) * twinData.metersPerUnit;
+            const dz = (p2.z - p1.z) * twinData.metersPerUnit;
+            const dy = (p2.y - p1.y) * twinData.metersPerUnit;
             const horizDistM = Math.hypot(dx, dz);
             const slopeDistM = Math.hypot(horizDistM, dy);
             const azRad = Math.atan2(dx, -dz);
@@ -864,7 +888,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       });
       sensorGroup.visible = L.sensors.visible;
 
-      nileWaterMesh.position.y = metersToUnits(BASE_NILE_ELEV_M + fMeters);
+      nileWaterMesh.position.y = twinData.metersToUnits(twinData.baseDatumM + fMeters);
 
       buildingMeshes.forEach((entry, bId) => {
         const isInundated = fMeters > 0.05 && fStats.affectedIds.has(bId);
@@ -928,6 +952,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       facadeTex.map.dispose();
       facadeTex.roughnessMap.dispose();
       rippleTex.dispose();
+      twinData.terrainTexture?.dispose();
       skyMat.dispose();
       controls.dispose();
       renderer.dispose();
@@ -953,8 +978,8 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
   };
 
   const centerUtm = useMemo(
-    () => latLonToUtm(groundStation.latDeg, groundStation.lonDeg),
-    [groundStation.latDeg, groundStation.lonDeg]
+    () => latLonToUtm(activeLocation.lat, activeLocation.lon),
+    [activeLocation.lat, activeLocation.lon]
   );
 
   return (
@@ -968,10 +993,16 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
             <div className="font-mono-tabular flex flex-wrap items-center gap-3 text-[11px]">
               <span className="flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
                 <MapPin className="h-3.5 w-3.5" />
-                GIZA / NILE 3D DIGITAL TWIN
+                {patchLoading
+                  ? 'SYNCING AWS DEM...'
+                  : twinData.isLiveDem
+                    ? `LIVE 3D TWIN (${activeLocation.name})`
+                    : `3D DIGITAL TWIN (${activeLocation.name})`}
               </span>
               <span className="opacity-35">|</span>
-              <span className="font-semibold">UTM {centerUtm.formatted}</span>
+              <span className="font-semibold">
+                UTM {centerUtm.formatted} • {domainExtentKm}×{domainExtentKm} km
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">

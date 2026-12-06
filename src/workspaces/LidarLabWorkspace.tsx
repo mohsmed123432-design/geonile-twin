@@ -9,16 +9,21 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { orbitalAudio } from '../lib/audio';
+import type { RealTerrainPatch } from '../lib/demSampler';
 import {
   ASPRS_CLASSES,
   type AsprsClassId,
   generateLidarPointCloud,
   LIDAR_TOTAL_POINTS,
-  LIDAR_WORLD_SCALE,
+  LIDAR_WORLD_SPAN,
 } from '../lib/lidarGenerator';
-import type { ThemeMode } from '../types/workspace';
+import type { ActiveLocation, ThemeMode } from '../types/workspace';
 
 export interface LidarLabWorkspaceProps {
+  activeLocation: ActiveLocation;
+  domainExtentKm: number;
+  realPatch: RealTerrainPatch | null;
+  patchLoading: boolean;
   hudHidden: boolean;
   theme: ThemeMode;
 }
@@ -149,11 +154,21 @@ const LIDAR_FRAG = /* glsl */ `
 `;
 
 export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
+  activeLocation,
+  domainExtentKm,
+  realPatch,
+  patchLoading,
   hudHidden,
   theme,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const cloudData = useMemo(() => generateLidarPointCloud(), []);
+  const cloudData = useMemo(
+    () => generateLidarPointCloud(domainExtentKm, realPatch),
+    [domainExtentKm, realPatch]
+  );
+  const cloudDataRef = useRef(cloudData);
+  cloudDataRef.current = cloudData;
+  const pointsMeshRef = useRef<THREE.Points | null>(null);
   const isDay = theme === 'day';
 
   const [colorMode, setColorMode] = useState<ColorMode>('ELEVATION');
@@ -201,13 +216,16 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
     theme,
   };
 
+  const worldToMeters = (domainExtentKm * 1000) / LIDAR_WORLD_SPAN;
+
   const profilePoints = useMemo<ProfileSample[]>(() => {
     if (!sliceEnabled) return [];
     const angleRad = (sliceAngleDeg * Math.PI) / 180;
     const cs = Math.cos(angleRad);
     const sn = Math.sin(angleRad);
-    const halfW = (sliceWidthM * LIDAR_WORLD_SCALE) / 2;
-    const posWorld = slicePosM * LIDAR_WORLD_SCALE;
+    const halfWorldSpan = LIDAR_WORLD_SPAN / 2;
+    const slicePosW = (slicePosM / 100) * halfWorldSpan * 0.85;
+    const halfW = Math.max(1.0, (sliceWidthM / 28) * 6.5);
 
     const samples: ProfileSample[] = [];
     const stride = 6;
@@ -220,9 +238,9 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
 
       const x = positions[i * 3];
       const z = positions[i * 3 + 2];
-      const perpDist = Math.abs(-sn * x + cs * z - posWorld);
+      const perpDist = Math.abs(-sn * x + cs * z - slicePosW);
       if (perpDist <= halfW) {
-        const alongM = (cs * x + sn * z) / LIDAR_WORLD_SCALE;
+        const alongM = (cs * x + sn * z) * worldToMeters;
         samples.push({
           distM: alongM,
           elevM: elevationsM[i],
@@ -233,7 +251,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       }
     }
     return samples;
-  }, [cloudData, sliceEnabled, slicePosM, sliceAngleDeg, sliceWidthM, classVisibility]);
+  }, [cloudData, sliceEnabled, slicePosM, sliceAngleDeg, sliceWidthM, classVisibility, worldToMeters]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -304,8 +322,9 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
         uUavScanPos: { value: new THREE.Vector2(0, 0) },
       },
     });
-    const pointsMesh = new THREE.Points(cloudData.geometry, lidarMat);
+    const pointsMesh = new THREE.Points(cloudDataRef.current.geometry, lidarMat);
     scene.add(pointsMesh);
+    pointsMeshRef.current = pointsMesh;
 
     const sliceBoxGeo = new THREE.BoxGeometry(126, 48, 1);
     const sliceBoxEdges = new THREE.EdgesGeometry(sliceBoxGeo);
@@ -369,7 +388,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       dayGrid.visible = dayMode;
       nightGrid.visible = !dayMode;
 
-      cloudData.geometry.setDrawRange(0, st.pointBudget);
+      cloudDataRef.current.geometry.setDrawRange(0, st.pointBudget);
 
       lidarMat.uniforms.uPointSize.value = st.pointSize;
       lidarMat.uniforms.uColorMode.value =
@@ -381,8 +400,8 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       lidarMat.uniforms.uShowCls14.value = st.classVisibility[14] ? 1 : 0;
 
       const angRad = (st.sliceAngleDeg * Math.PI) / 180;
-      const slicePosW = st.slicePosM * LIDAR_WORLD_SCALE;
-      const sliceHalfW = (st.sliceWidthM * LIDAR_WORLD_SCALE) / 2;
+      const slicePosW = (st.slicePosM / 100) * (LIDAR_WORLD_SPAN / 2) * 0.85;
+      const sliceHalfW = Math.max(1.0, (st.sliceWidthM / 28) * 6.5);
 
       lidarMat.uniforms.uSliceEnabled.value = st.sliceEnabled ? 1 : 0;
       lidarMat.uniforms.uIsolateSlice.value = st.isolateSlice ? 1 : 0;
@@ -394,7 +413,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       sliceBox.rotation.y = -angRad;
       sliceBox.position.x = -Math.sin(angRad) * slicePosW;
       sliceBox.position.z = Math.cos(angRad) * slicePosW;
-      sliceBox.scale.z = Math.max(0.5, st.sliceWidthM * LIDAR_WORLD_SCALE);
+      sliceBox.scale.z = sliceHalfW * 2;
 
       uavGroup.visible = st.uavActive;
       lidarMat.uniforms.uUavEnabled.value = st.uavActive ? 1 : 0;
@@ -429,15 +448,28 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       sliceBoxGeo.dispose();
       sliceBoxEdges.dispose();
       fanGeo.dispose();
+      pointsMeshRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {
         container.removeChild(renderer.domElement);
       }
     };
+  }, []);
+
+  // Swap point cloud BufferGeometry cleanly when location or extent changes
+  useEffect(() => {
+    if (pointsMeshRef.current) {
+      pointsMeshRef.current.geometry = cloudData.geometry;
+    }
+    return () => {
+      cloudData.geometry.dispose();
+    };
   }, [cloudData]);
 
   const activeClassCount = Object.values(classVisibility).filter(Boolean).length;
-  const densityPtsM2 = (pointBudget / (240 * 240)).toFixed(1);
+  const areaM2 = domainExtentKm * 1000 * (domainExtentKm * 1000);
+  const densityPtsM2 = (pointBudget / Math.max(1, areaM2 / 100)).toFixed(1);
+  const halfExtentKm = domainExtentKm / 2;
 
   return (
     <div
@@ -457,7 +489,11 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
             <div className="font-mono-tabular flex flex-wrap items-center gap-3 text-[11px]">
               <span className="flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
                 <Sparkles className="h-3.5 w-3.5" />
-                AIRBORNE LiDAR CLOUD (SOFT SPLAT + EDL)
+                {patchLoading
+                  ? 'SYNCING REAL DEM...'
+                  : cloudData.isLiveDem
+                    ? `LIVE AWS DEM LiDAR (${activeLocation.name})`
+                    : `LiDAR CLOUD (${activeLocation.name})`}
               </span>
               <span className="opacity-35">|</span>
               <span>
@@ -465,7 +501,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
                 {LIDAR_TOTAL_POINTS.toLocaleString()}
               </span>
               <span className="opacity-35">|</span>
-              <span>DENSITY: {densityPtsM2} pts/m²</span>
+              <span>AOI: {domainExtentKm}×{domainExtentKm} km • {densityPtsM2} idx</span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -761,12 +797,13 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
                 }`}
                 preserveAspectRatio="none"
               >
-                {[0, 20, 40, 60, 80].map((elev) => {
-                  const y = 110 - (elev / 85) * 100;
+                {[0, 0.25, 0.5, 0.75, 1.0].map((frac) => {
+                  const elev = cloudData.minElevM + frac * (cloudData.maxElevM - cloudData.minElevM);
+                  const y = 110 - frac * 100;
                   return (
-                    <g key={elev}>
+                    <g key={frac}>
                       <line
-                        x1={40}
+                        x1={46}
                         x2={990}
                         y1={y}
                         y2={y}
@@ -780,17 +817,18 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
                         fontSize="10"
                         fontFamily="JetBrains Mono"
                       >
-                        {elev}m
+                        {Math.round(elev)}m
                       </text>
                     </g>
                   );
                 })}
 
-                {[-100, -50, 0, 50, 100].map((d) => {
-                  const x = 40 + ((d + 125) / 250) * 950;
+                {[-1, -0.5, 0, 0.5, 1].map((frac) => {
+                  const x = 46 + ((frac + 1) / 2) * 944;
+                  const kmVal = (frac * halfExtentKm).toFixed(1);
                   return (
                     <text
-                      key={d}
+                      key={frac}
                       x={x}
                       y={117}
                       textAnchor="middle"
@@ -798,14 +836,16 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
                       fontSize="9"
                       fontFamily="JetBrains Mono"
                     >
-                      {d}m
+                      {kmVal}km
                     </text>
                   );
                 })}
 
                 {profilePoints.map((pt, idx) => {
-                  const cx = 40 + ((pt.distM + 125) / 250) * 950;
-                  const cy = Math.max(4, Math.min(110, 110 - (pt.elevM / 85) * 100));
+                  const halfM = halfExtentKm * 1000;
+                  const cx = 46 + ((pt.distM + halfM) / Math.max(1, halfM * 2)) * 944;
+                  const elevSpan = Math.max(1, cloudData.maxElevM - cloudData.minElevM);
+                  const cy = Math.max(4, Math.min(110, 110 - ((pt.elevM - cloudData.minElevM) / elevSpan) * 100));
                   const clsInfo = ASPRS_CLASSES.find((c) => c.id === pt.cls);
                   const fill =
                     colorMode === 'ASPRS'

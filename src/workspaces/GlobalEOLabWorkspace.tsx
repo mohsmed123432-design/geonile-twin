@@ -36,11 +36,17 @@ import {
   type SpatialBookmark,
   STRATEGIC_BOOKMARKS,
 } from '../lib/globalEoApis';
-import type { ActiveLocation, ThemeMode } from '../types/workspace';
+import {
+  type ActiveTarget,
+  createActiveTarget,
+  type ThemeMode,
+} from '../types/workspace';
 
 export interface GlobalEOLabWorkspaceProps {
-  activeLocation: ActiveLocation;
-  onSelectLocation: (loc: ActiveLocation) => void;
+  activeLocation: ActiveTarget;
+  onSelectLocation: (loc: ActiveTarget) => void;
+  autoApplyOnClick: boolean;
+  onToggleAutoApplyOnClick: () => void;
   hudHidden: boolean;
   theme: ThemeMode;
 }
@@ -76,10 +82,19 @@ const S2_SOURCE: maplibregl.RasterSourceSpecification = {
 export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
   activeLocation,
   onSelectLocation,
+  autoApplyOnClick,
+  onToggleAutoApplyOnClick,
   hudHidden,
   theme,
 }) => {
   const isDay = theme === 'day';
+
+  const autoApplyRef = useRef<boolean>(autoApplyOnClick);
+  autoApplyRef.current = autoApplyOnClick;
+  const activeExtentRef = useRef<number>(activeLocation.extentKm);
+  activeExtentRef.current = activeLocation.extentKm;
+  const onSelectLocationRef = useRef(onSelectLocation);
+  onSelectLocationRef.current = onSelectLocation;
 
   const mainContainerRef = useRef<HTMLDivElement | null>(null);
   const compareContainerRef = useRef<HTMLDivElement | null>(null);
@@ -113,7 +128,7 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
   const [activeBookmark, setActiveBookmark] = useState<SpatialBookmark>(
     STRATEGIC_BOOKMARKS[0]
   );
-  const initialLocationRef = useRef<ActiveLocation>(activeLocation);
+  const initialLocationRef = useRef<ActiveTarget>(activeLocation);
   const lastSyncedKeyRef = useRef<string>(
     `${activeLocation.lat.toFixed(5)},${activeLocation.lon.toFixed(5)}`
   );
@@ -154,29 +169,50 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
   }, [activeGeeId, savedGeeLayers, gibsLayerId, gibsDate]);
 
   // Query real-time APIs on map point click or bookmark fly-to
-  const inspectLocation = useCallback(async (lat: number, lon: number) => {
-    const reqId = ++telemetryReqIdRef.current;
-    setTelemetryLoading(true);
+  const inspectLocation = useCallback(
+    async (lat: number, lon: number, commitOnResolve = false) => {
+      const reqId = ++telemetryReqIdRef.current;
+      setTelemetryLoading(true);
 
-    if (mainMapRef.current) {
-      if (!markerRef.current) {
-        const el = document.createElement('div');
-        el.className =
-          'h-5 w-5 rounded-full border-2 border-white bg-blue-600 shadow-[0_0_16px_rgba(37,99,235,0.9)] ring-4 ring-blue-400/40';
-        markerRef.current = new maplibregl.Marker({ element: el })
-          .setLngLat([lon, lat])
-          .addTo(mainMapRef.current);
-      } else {
-        markerRef.current.setLngLat([lon, lat]);
+      if (mainMapRef.current) {
+        if (!markerRef.current) {
+          const el = document.createElement('div');
+          el.className =
+            'h-5 w-5 rounded-full border-2 border-white bg-blue-600 shadow-[0_0_16px_rgba(37,99,235,0.9)] ring-4 ring-blue-400/40';
+          markerRef.current = new maplibregl.Marker({ element: el })
+            .setLngLat([lon, lat])
+            .addTo(mainMapRef.current);
+        } else {
+          markerRef.current.setLngLat([lon, lat]);
+        }
       }
-    }
 
-    const report = await fetchPointTelemetry(lat, lon);
-    if (reqId === telemetryReqIdRef.current) {
-      setTelemetry(report);
-      setTelemetryLoading(false);
-    }
-  }, []);
+      const report = await fetchPointTelemetry(lat, lon);
+      if (reqId === telemetryReqIdRef.current) {
+        setTelemetry(report);
+        setTelemetryLoading(false);
+        if (commitOnResolve) {
+          const shortName =
+            report.locationName.split(',')[0].trim() || report.locationName;
+          lastSyncedKeyRef.current = `${lat.toFixed(5)},${lon.toFixed(5)}`;
+          onSelectLocationRef.current(
+            createActiveTarget({
+              name: shortName,
+              lat,
+              lon,
+              elevationM: report.elevationM,
+              extentKm: activeExtentRef.current,
+              updatedFromStage: 'GLOBAL_EO_LAB',
+              zoom: mainMapRef.current?.getZoom() ?? 15,
+              pitch: mainMapRef.current?.getPitch() ?? 52,
+              bearing: mainMapRef.current?.getBearing() ?? 0,
+            })
+          );
+        }
+      }
+    },
+    []
+  );
 
   // Auto-probe valid NASA GIBS date when user switches GIBS layer
   useEffect(() => {
@@ -261,7 +297,23 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
 
     map.on('click', (e: maplibregl.MapMouseEvent) => {
       orbitalAudio.playClick(987.77);
-      void inspectLocation(e.lngLat.lat, e.lngLat.lng);
+      const shouldAuto = autoApplyRef.current;
+      if (shouldAuto) {
+        lastSyncedKeyRef.current = `${e.lngLat.lat.toFixed(5)},${e.lngLat.lng.toFixed(5)}`;
+        onSelectLocationRef.current(
+          createActiveTarget({
+            name: `Map Pick (${e.lngLat.lat.toFixed(3)}°, ${e.lngLat.lng.toFixed(3)}°)`,
+            lat: e.lngLat.lat,
+            lon: e.lngLat.lng,
+            extentKm: activeExtentRef.current,
+            updatedFromStage: 'GLOBAL_EO_LAB',
+            zoom: map.getZoom(),
+            pitch: map.getPitch(),
+            bearing: map.getBearing(),
+          })
+        );
+      }
+      void inspectLocation(e.lngLat.lat, e.lngLat.lng, shouldAuto);
     });
 
     mainMapRef.current = map;
@@ -429,17 +481,21 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
       duration: 2100,
       essential: true,
     });
-    void inspectLocation(bm.lat, bm.lon);
-    onSelectLocation({
-      name: bm.titleEn,
-      arabicName: bm.titleAr,
-      lat: bm.lat,
-      lon: bm.lon,
-      zoom: bm.zoom,
-      pitch: bm.pitch,
-      bearing: bm.bearing ?? 0,
-      altKm: 0.08,
-    });
+    void inspectLocation(bm.lat, bm.lon, false);
+    onSelectLocation(
+      createActiveTarget({
+        name: bm.titleEn,
+        arabicName: bm.titleAr,
+        lat: bm.lat,
+        lon: bm.lon,
+        extentKm: bm.defaultExtentKm ?? activeLocation.extentKm,
+        updatedFromStage: 'BOOKMARK',
+        zoom: bm.zoom,
+        pitch: bm.pitch,
+        bearing: bm.bearing ?? 0,
+        altKm: 0.08,
+      })
+    );
   };
 
   const handlePromoteTelemetryToActiveTarget = () => {
@@ -447,16 +503,19 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
     orbitalAudio.playLockTone(523.25, 783.99);
     lastSyncedKeyRef.current = `${telemetry.lat.toFixed(5)},${telemetry.lon.toFixed(5)}`;
     const shortName = telemetry.locationName.split(',')[0].trim() || telemetry.locationName;
-    onSelectLocation({
-      name: shortName,
-      lat: telemetry.lat,
-      lon: telemetry.lon,
-      zoom: mainMapRef.current?.getZoom() ?? 15,
-      pitch: mainMapRef.current?.getPitch() ?? 52,
-      bearing: mainMapRef.current?.getBearing() ?? 0,
-      altKm:
-        telemetry.elevationM !== null ? Math.max(0.01, telemetry.elevationM / 1000) : 0.08,
-    });
+    onSelectLocation(
+      createActiveTarget({
+        name: shortName,
+        lat: telemetry.lat,
+        lon: telemetry.lon,
+        elevationM: telemetry.elevationM,
+        extentKm: activeLocation.extentKm,
+        updatedFromStage: 'GLOBAL_EO_LAB',
+        zoom: mainMapRef.current?.getZoom() ?? 15,
+        pitch: mainMapRef.current?.getPitch() ?? 52,
+        bearing: mainMapRef.current?.getBearing() ?? 0,
+      })
+    );
   };
 
   const handleAddGeeLayer = (e: React.FormEvent) => {
@@ -844,14 +903,28 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={handlePromoteTelemetryToActiveTarget}
-                        className="font-mono-tabular mt-2 flex w-full items-center justify-center gap-1.5 rounded-md bg-gradient-to-r from-blue-600 to-emerald-600 px-3 py-1.5 text-[11px] font-bold text-white shadow-sm transition hover:brightness-110"
-                      >
-                        <Target className="h-3.5 w-3.5" />
-                        Set as Active Target for Stages 01–04
-                      </button>
+                      <div className="mt-2 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handlePromoteTelemetryToActiveTarget}
+                          className="font-mono-tabular flex flex-1 items-center justify-center gap-1.5 rounded-md bg-gradient-to-r from-blue-600 to-emerald-600 px-2.5 py-1.5 text-[10.5px] font-bold text-white shadow-sm transition hover:brightness-110"
+                        >
+                          <Target className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">Set as Active Target for Stages 01–04</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={onToggleAutoApplyOnClick}
+                          title="Automatically push Stage 05 map clicks to Stages 01–04"
+                          className={`font-mono-tabular shrink-0 rounded-md border px-2 py-1.5 text-[9.5px] font-bold transition ${
+                            autoApplyOnClick
+                              ? 'border-emerald-600 bg-emerald-600 text-white'
+                              : 'studio-subcard opacity-80 hover:opacity-100'
+                          }`}
+                        >
+                          AUTO {autoApplyOnClick ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
                     </div>
 
                     {/* Environmental, Soil & Solar Grid */}

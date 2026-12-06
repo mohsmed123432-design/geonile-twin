@@ -37,13 +37,15 @@ function loadCorsImage(url: string): Promise<HTMLImageElement | null> {
   });
 }
 
-function chooseTileZoom(lat: number, extentKm: number): number {
+function chooseZoomLevels(lat: number, extentKm: number): { demZoom: number; rgbZoom: number } {
   const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   const metersPerTileAtZ0 = 40075016.686 * cosLat;
   const targetMeters = extentKm * 1000;
-  // Aim for ~1.8 tiles across the AOI
-  const zFloat = Math.log2((metersPerTileAtZ0 * 1.6) / Math.max(500, targetMeters));
-  return Math.max(7, Math.min(14, Math.round(zFloat)));
+  // Aim for crisp multi-tile coverage (~2-3 tiles across AOI), higher zoom for optical imagery at 1-2 km
+  const zFloat = Math.log2((metersPerTileAtZ0 * 2.1) / Math.max(400, targetMeters));
+  const demZoom = Math.max(7, Math.min(15, Math.round(zFloat)));
+  const rgbZoom = Math.max(7, Math.min(17, Math.round(zFloat) + (extentKm <= 5 ? 1 : 0)));
+  return { demZoom, rgbZoom };
 }
 
 function makeSampler(
@@ -79,16 +81,80 @@ function makeSampler(
   return { sampleElevNorm, sampleRgbNorm };
 }
 
+async function fetchMosaicCanvas(
+  lat: number,
+  lon: number,
+  extentKm: number,
+  zoom: number,
+  urlBuilder: (z: number, x: number, y: number) => string
+): Promise<{ canvas: HTMLCanvasElement; sx: number; sy: number; sw: number; sh: number; count: number }> {
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const metersPerPixel = (40075016.686 * cosLat) / (Math.pow(2, zoom) * 256);
+  const halfPx = (extentKm * 1000) / 2 / metersPerPixel;
+
+  const center = latLonToWorldMercator(lat, lon, zoom);
+  const minPx = center.px - halfPx;
+  const maxPx = center.px + halfPx;
+  const minPy = center.py - halfPx;
+  const maxPy = center.py + halfPx;
+
+  const minTileX = Math.floor(minPx / 256);
+  const maxTileX = Math.floor(maxPx / 256);
+  const minTileY = Math.floor(minPy / 256);
+  const maxTileY = Math.floor(maxPy / 256);
+  const maxTileIdx = Math.pow(2, zoom);
+
+  const tilesX = Math.max(1, maxTileX - minTileX + 1);
+  const tilesY = Math.max(1, maxTileY - minTileY + 1);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = tilesX * 256;
+  canvas.height = tilesY * 256;
+  const ctx = canvas.getContext('2d')!;
+
+  const jobs: Array<Promise<void>> = [];
+  let count = 0;
+
+  for (let ty = minTileY; ty <= maxTileY; ty++) {
+    if (ty < 0 || ty >= maxTileIdx) continue;
+    for (let tx = minTileX; tx <= maxTileX; tx++) {
+      const wrappedX = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
+      const dx = (tx - minTileX) * 256;
+      const dy = (ty - minTileY) * 256;
+
+      jobs.push(
+        loadCorsImage(urlBuilder(zoom, wrappedX, ty)).then((img) => {
+          if (img) {
+            ctx.drawImage(img, dx, dy);
+            count++;
+          }
+        })
+      );
+    }
+  }
+
+  await Promise.all(jobs);
+
+  return {
+    canvas,
+    sx: minPx - minTileX * 256,
+    sy: minPy - minTileY * 256,
+    sw: Math.max(4, maxPx - minPx),
+    sh: Math.max(4, maxPy - minPy),
+    count,
+  };
+}
+
 /**
  * Fetches real AWS Terrarium DEM tiles + Esri World Imagery tiles covering extentKm x extentKm
- * centered at (lat, lon). Cached per location & extent.
+ * centered strictly at (lat, lon). Cached per location & extent.
  */
 export async function fetchRealTerrainPatch(
   lat: number,
   lon: number,
   extentKm: number
 ): Promise<RealTerrainPatch> {
-  const key = `${lat.toFixed(4)}_${lon.toFixed(4)}_${extentKm.toFixed(1)}`;
+  const key = `${lat.toFixed(5)}_${lon.toFixed(5)}_${extentKm.toFixed(1)}`;
   const cached = patchCache.get(key);
   if (cached) return cached;
 
@@ -96,88 +162,62 @@ export async function fetchRealTerrainPatch(
   if (inflight) return inflight;
 
   const task = (async (): Promise<RealTerrainPatch> => {
-    const gridSize = 256;
-    const zoom = chooseTileZoom(lat, extentKm);
-    const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-    const metersPerPixel = (40075016.686 * cosLat) / (Math.pow(2, zoom) * 256);
-    const halfPx = (extentKm * 1000) / 2 / metersPerPixel;
+    const gridSize = 512;
+    const { demZoom, rgbZoom } = chooseZoomLevels(lat, extentKm);
 
-    const center = latLonToWorldMercator(lat, lon, zoom);
-    const minPx = center.px - halfPx;
-    const maxPx = center.px + halfPx;
-    const minPy = center.py - halfPx;
-    const maxPy = center.py + halfPx;
+    const [demMosaic, rgbMosaic] = await Promise.all([
+      fetchMosaicCanvas(
+        lat,
+        lon,
+        extentKm,
+        demZoom,
+        (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`
+      ),
+      fetchMosaicCanvas(
+        lat,
+        lon,
+        extentKm,
+        rgbZoom,
+        (z, x, y) =>
+          `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`
+      ),
+    ]);
 
-    const minTileX = Math.floor(minPx / 256);
-    const maxTileX = Math.floor(maxPx / 256);
-    const minTileY = Math.floor(minPy / 256);
-    const maxTileY = Math.floor(maxPy / 256);
-    const maxTileIdx = Math.pow(2, zoom);
+    const demSuccessCount = demMosaic.count;
+    const rgbSuccessCount = rgbMosaic.count;
 
-    const tilesX = Math.max(1, maxTileX - minTileX + 1);
-    const tilesY = Math.max(1, maxTileY - minTileY + 1);
-
-    const demCanvas = document.createElement('canvas');
-    demCanvas.width = tilesX * 256;
-    demCanvas.height = tilesY * 256;
-    const demCtx = demCanvas.getContext('2d')!;
-
-    const rgbCanvas = document.createElement('canvas');
-    rgbCanvas.width = tilesX * 256;
-    rgbCanvas.height = tilesY * 256;
-    const rgbCtx = rgbCanvas.getContext('2d')!;
-
-    const jobs: Array<Promise<void>> = [];
-    let demSuccessCount = 0;
-    let rgbSuccessCount = 0;
-
-    for (let ty = minTileY; ty <= maxTileY; ty++) {
-      if (ty < 0 || ty >= maxTileIdx) continue;
-      for (let tx = minTileX; tx <= maxTileX; tx++) {
-        const wrappedX = ((tx % maxTileIdx) + maxTileIdx) % maxTileIdx;
-        const dx = (tx - minTileX) * 256;
-        const dy = (ty - minTileY) * 256;
-
-        const demUrl = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${zoom}/${wrappedX}/${ty}.png`;
-        const esriUrl = `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zoom}/${ty}/${wrappedX}`;
-
-        jobs.push(
-          loadCorsImage(demUrl).then((img) => {
-            if (img) {
-              demCtx.drawImage(img, dx, dy);
-              demSuccessCount++;
-            }
-          })
-        );
-        jobs.push(
-          loadCorsImage(esriUrl).then((img) => {
-            if (img) {
-              rgbCtx.drawImage(img, dx, dy);
-              rgbSuccessCount++;
-            }
-          })
-        );
-      }
-    }
-
-    await Promise.all(jobs);
-
-    // Resample AOI rectangle directly into 256x256 buffers
+    // Resample AOI rectangle strictly centered at (lat, lon) into 512x512 buffers
     const cropDem = document.createElement('canvas');
     cropDem.width = gridSize;
     cropDem.height = gridSize;
     const cropDemCtx = cropDem.getContext('2d')!;
-    const sx = minPx - minTileX * 256;
-    const sy = minPy - minTileY * 256;
-    const sw = Math.max(4, maxPx - minPx);
-    const sh = Math.max(4, maxPy - minPy);
-    cropDemCtx.drawImage(demCanvas, sx, sy, sw, sh, 0, 0, gridSize, gridSize);
+    cropDemCtx.drawImage(
+      demMosaic.canvas,
+      demMosaic.sx,
+      demMosaic.sy,
+      demMosaic.sw,
+      demMosaic.sh,
+      0,
+      0,
+      gridSize,
+      gridSize
+    );
 
     const cropRgb = document.createElement('canvas');
     cropRgb.width = gridSize;
     cropRgb.height = gridSize;
     const cropRgbCtx = cropRgb.getContext('2d')!;
-    cropRgbCtx.drawImage(rgbCanvas, sx, sy, sw, sh, 0, 0, gridSize, gridSize);
+    cropRgbCtx.drawImage(
+      rgbMosaic.canvas,
+      rgbMosaic.sx,
+      rgbMosaic.sy,
+      rgbMosaic.sw,
+      rgbMosaic.sh,
+      0,
+      0,
+      gridSize,
+      gridSize
+    );
 
     const demData = cropDemCtx.getImageData(0, 0, gridSize, gridSize).data;
     const rgbData = cropRgbCtx.getImageData(0, 0, gridSize, gridSize).data;

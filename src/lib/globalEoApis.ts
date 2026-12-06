@@ -62,6 +62,7 @@ export interface SpatialBookmark {
   zoom: number;
   pitch: number;
   bearing?: number;
+  defaultExtentKm?: number;
   descriptionAr: string;
   descriptionEn: string;
 }
@@ -76,6 +77,7 @@ export const STRATEGIC_BOOKMARKS: SpatialBookmark[] = [
     zoom: 18,
     pitch: 55,
     bearing: -15,
+    defaultExtentKm: 2,
     descriptionAr:
       'المقر الرئيسي لكلية بنها-ووهان للدراسات العليا وقسم الجيوماتكس بمدينة العبور — لقطة معمارية دقيقة للحرم الجامعي.',
     descriptionEn:
@@ -87,9 +89,10 @@ export const STRATEGIC_BOOKMARKS: SpatialBookmark[] = [
     titleEn: 'Benha & Qalyubia Agro-Zone',
     lat: 30.466,
     lon: 31.1848,
-    zoom: 13.5,
-    pitch: 50,
+    zoom: 15,
+    pitch: 52,
     bearing: 12,
+    defaultExtentKm: 2,
     descriptionAr:
       'مراقبة الزحف العمراني على الأراضي الزراعية الخصبة ومؤشرات الرطوبة والنمو النباتي بمحافظة القليوبية.',
     descriptionEn:
@@ -104,6 +107,7 @@ export const STRATEGIC_BOOKMARKS: SpatialBookmark[] = [
     zoom: 12,
     pitch: 45,
     bearing: 0,
+    defaultExtentKm: 16,
     descriptionAr:
       'نقطة تفرع فرعي رشيد ودمياط — مؤشر الأمن المائي والغطاء النباتي وتغيرات حرارة السطح بالدلتا.',
     descriptionEn:
@@ -118,6 +122,7 @@ export const STRATEGIC_BOOKMARKS: SpatialBookmark[] = [
     zoom: 10.5,
     pitch: 40,
     bearing: -10,
+    defaultExtentKm: 50,
     descriptionAr:
       'رصد دوائر الاستصلاح الزراعي المحوري في جنوب مصر ومراقبة كفاءة الري والتبخر النتحي بالاستشعار عن بُعد.',
     descriptionEn:
@@ -132,6 +137,7 @@ export const STRATEGIC_BOOKMARKS: SpatialBookmark[] = [
     zoom: 15.5,
     pitch: 55,
     bearing: 25,
+    defaultExtentKm: 2,
     descriptionAr:
       'جامعة ووهان بالصين — الشريك الأكاديمي الدولي الرائد عالمياً في علوم الجيوماتكس والاستشعار عن بُعد.',
     descriptionEn:
@@ -217,19 +223,14 @@ export interface PointTelemetryReport {
   fetchedAtIso: string;
 }
 
-export async function fetchPointTelemetry(
+export async function reverseGeocodeAndElev(
   lat: number,
   lon: number
-): Promise<PointTelemetryReport> {
-  const utm = latLonToUtm(lat, lon);
-  const wgs84Text = formatLatLon(lat, lon);
-
-  const weatherPromise = fetch(
-    `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(5)}&longitude=${lon.toFixed(
-      5
-    )}&current=temperature_2m,wind_speed_10m,shortwave_radiation,soil_temperature_0cm,soil_moisture_0_to_1cm&daily=et0_fao_evapotranspiration&timezone=auto`
-  ).then((r) => (r.ok ? r.json() : null));
-
+): Promise<{
+  locationName: string;
+  elevationM: number | null;
+  elevationSource: string;
+}> {
   const elevPromise = fetch(
     `https://api.open-meteo.com/v1/elevation?latitude=${lat.toFixed(5)}&longitude=${lon.toFixed(5)}`
   )
@@ -253,28 +254,14 @@ export async function fetchPointTelemetry(
   const geoPromise = fetch(
     `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(
       5
-    )}&lon=${lon.toFixed(5)}&accept-language=ar,en`
+    )}&lon=${lon.toFixed(5)}&accept-language=en,ar`
   )
     .then((r) => (r.ok ? r.json() : null))
     .catch(() => null);
 
-  const [weatherRes, elevRes, geoRes] = await Promise.allSettled([
-    weatherPromise,
-    elevPromise,
-    geoPromise,
-  ]);
-
-  const wJson = weatherRes.status === 'fulfilled' ? weatherRes.value : null;
+  const [elevRes, geoRes] = await Promise.allSettled([elevPromise, geoPromise]);
   const eVal = elevRes.status === 'fulfilled' ? elevRes.value : { val: null, src: 'Unavailable' };
   const gJson = geoRes.status === 'fulfilled' ? geoRes.value : null;
-
-  const cur = wJson?.current;
-  const dailyTimes: string[] = wJson?.daily?.time ?? [];
-  const dailyEt0: number[] = wJson?.daily?.et0_fao_evapotranspiration ?? [];
-  const et0Daily = dailyTimes.slice(0, 7).map((d, i) => ({
-    date: d.slice(5),
-    mm: typeof dailyEt0[i] === 'number' ? dailyEt0[i] : 0,
-  }));
 
   const addr = gJson?.address;
   const placeParts = [
@@ -285,16 +272,56 @@ export async function fetchPointTelemetry(
   const locationName =
     placeParts.length > 0
       ? placeParts.join(' • ')
-      : gJson?.display_name?.split(',').slice(0, 3).join(' • ') || 'Global Location';
+      : gJson?.display_name?.split(',').slice(0, 3).join(' • ') ||
+        `${lat.toFixed(3)}°, ${lon.toFixed(3)}°`;
+
+  return {
+    locationName,
+    elevationM: eVal.val,
+    elevationSource: eVal.src,
+  };
+}
+
+export async function fetchPointTelemetry(
+  lat: number,
+  lon: number
+): Promise<PointTelemetryReport> {
+  const utm = latLonToUtm(lat, lon);
+  const wgs84Text = formatLatLon(lat, lon);
+
+  const weatherPromise = fetch(
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(5)}&longitude=${lon.toFixed(
+      5
+    )}&current=temperature_2m,wind_speed_10m,shortwave_radiation,soil_temperature_0cm,soil_moisture_0_to_1cm&daily=et0_fao_evapotranspiration&timezone=auto`
+  ).then((r) => (r.ok ? r.json() : null));
+
+  const [weatherRes, geoElevRes] = await Promise.allSettled([
+    weatherPromise,
+    reverseGeocodeAndElev(lat, lon),
+  ]);
+
+  const wJson = weatherRes.status === 'fulfilled' ? weatherRes.value : null;
+  const geoElev =
+    geoElevRes.status === 'fulfilled'
+      ? geoElevRes.value
+      : { locationName: 'Global Location', elevationM: null, elevationSource: 'Unavailable' };
+
+  const cur = wJson?.current;
+  const dailyTimes: string[] = wJson?.daily?.time ?? [];
+  const dailyEt0: number[] = wJson?.daily?.et0_fao_evapotranspiration ?? [];
+  const et0Daily = dailyTimes.slice(0, 7).map((d, i) => ({
+    date: d.slice(5),
+    mm: typeof dailyEt0[i] === 'number' ? dailyEt0[i] : 0,
+  }));
 
   return {
     lat,
     lon,
     wgs84Text,
     utm,
-    locationName,
-    elevationM: eVal.val,
-    elevationSource: eVal.src,
+    locationName: geoElev.locationName,
+    elevationM: geoElev.elevationM,
+    elevationSource: geoElev.elevationSource,
     temperatureC: typeof cur?.temperature_2m === 'number' ? cur.temperature_2m : null,
     windSpeedKmh: typeof cur?.wind_speed_10m === 'number' ? cur.wind_speed_10m : null,
     solarRadiationWm2:
@@ -315,6 +342,7 @@ export interface SearchPlaceResult {
   lat: number;
   lon: number;
   zoom?: number;
+  defaultExtentKm?: number;
 }
 
 const LOCAL_LANDMARKS: SearchPlaceResult[] = [
@@ -325,6 +353,7 @@ const LOCAL_LANDMARKS: SearchPlaceResult[] = [
     lat: 30.243596,
     lon: 31.457825,
     zoom: 18,
+    defaultExtentKm: 2,
   },
   {
     name: 'Benha University Main Campus (جامعة بنها)',
@@ -333,6 +362,7 @@ const LOCAL_LANDMARKS: SearchPlaceResult[] = [
     lat: 30.466,
     lon: 31.1848,
     zoom: 15,
+    defaultExtentKm: 2,
   },
   {
     name: 'Wuhan University Partner Campus (جامعة ووهان)',
@@ -341,6 +371,7 @@ const LOCAL_LANDMARKS: SearchPlaceResult[] = [
     lat: 30.5365,
     lon: 114.3643,
     zoom: 15.5,
+    defaultExtentKm: 2,
   },
   {
     name: 'El-Qanater El-Khayreya / Nile Delta Barrages (القناطر الخيرية)',

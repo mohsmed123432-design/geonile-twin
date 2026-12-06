@@ -9,6 +9,8 @@ import {
 } from '../data/satellites';
 import { orbitalAudio } from '../lib/audio';
 import type { VisionMode } from '../lib/earthShaders';
+import { latLonToUtm } from '../lib/geodesy';
+import { reverseGeocodeAndElev } from '../lib/globalEoApis';
 import {
   computeNextPassCountdown,
   createSatRec,
@@ -16,12 +18,17 @@ import {
   type PassPrediction,
   type SatelliteState,
 } from '../lib/orbital';
-import type { ThemeMode } from '../types/workspace';
+import {
+  type ActiveTarget,
+  createActiveTarget,
+  type ThemeMode,
+} from '../types/workspace';
 
 export interface OrbitalCommandWorkspaceProps {
-  groundStation: GroundStation;
-  domainExtentKm: number;
-  onMoveGroundStation: (latDeg: number, lonDeg: number) => void;
+  activeLocation: ActiveTarget;
+  autoSyncAllStages: boolean;
+  onToggleAutoSyncAllStages: () => void;
+  onSelectTarget: (target: ActiveTarget) => void;
   onResetGroundStation: () => void;
   onEnterDigitalTwin: () => void;
   hudHidden: boolean;
@@ -29,9 +36,10 @@ export interface OrbitalCommandWorkspaceProps {
 }
 
 export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = ({
-  groundStation,
-  domainExtentKm,
-  onMoveGroundStation,
+  activeLocation,
+  autoSyncAllStages,
+  onToggleAutoSyncAllStages,
+  onSelectTarget,
   onResetGroundStation,
   onEnterDigitalTwin,
   hudHidden,
@@ -75,6 +83,94 @@ export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = (
 
   const lastPassCalcMsRef = useRef<number>(0);
   const prevLosRef = useRef<boolean>(false);
+  const pickSeqRef = useRef<number>(0);
+
+  // Previewed Globe click point (immediately synced when autoSyncAllStages=true, or staged until Apply)
+  const [candidateTarget, setCandidateTarget] = useState<ActiveTarget | null>(null);
+  const [resolvingName, setResolvingName] = useState<boolean>(false);
+
+  // Clear local preview whenever activeLocation updates from outside Stage 01
+  useEffect(() => {
+    if (activeLocation.updatedFromStage !== 'ORBITAL_COMMAND') {
+      setCandidateTarget(null);
+      setResolvingName(false);
+    }
+  }, [activeLocation]);
+
+  const displayedTarget = candidateTarget ?? activeLocation;
+  const groundStation: GroundStation = {
+    name: displayedTarget.arabicName || displayedTarget.name,
+    latDeg: displayedTarget.lat,
+    lonDeg: displayedTarget.lon,
+    altKm: displayedTarget.altKm,
+  };
+  const targetUtmFormatted = `${displayedTarget.utmZone}${displayedTarget.utmHemisphere} ${displayedTarget.easting}E ${displayedTarget.northing}N`;
+  const hasUncommittedTarget =
+    candidateTarget !== null &&
+    (Math.abs(candidateTarget.lat - activeLocation.lat) > 0.0001 ||
+      Math.abs(candidateTarget.lon - activeLocation.lon) > 0.0001);
+
+  const externalFocusKey =
+    activeLocation.updatedFromStage !== 'ORBITAL_COMMAND'
+      ? `${activeLocation.lat.toFixed(5)},${activeLocation.lon.toFixed(5)},${activeLocation.updatedFromStage}`
+      : undefined;
+
+  const handlePickGlobePoint = useCallback(
+    (latDeg: number, lonDeg: number) => {
+      orbitalAudio.playClick(783.99);
+      const seq = ++pickSeqRef.current;
+      const utm = latLonToUtm(latDeg, lonDeg);
+      const initialTarget = createActiveTarget({
+        lat: latDeg,
+        lon: lonDeg,
+        name: `Globe Pick (${latDeg.toFixed(2)}°, ${lonDeg.toFixed(2)}°)`,
+        extentKm: activeLocation.extentKm,
+        elevationM: null,
+        updatedFromStage: 'ORBITAL_COMMAND',
+        zoom: activeLocation.extentKm <= 3 ? 16 : 13.5,
+        pitch: 52,
+        bearing: 0,
+      });
+
+      setCandidateTarget(initialTarget);
+      setResolvingName(true);
+
+      if (autoSyncAllStages) {
+        onSelectTarget(initialTarget);
+      }
+
+      void reverseGeocodeAndElev(latDeg, lonDeg).then((geo) => {
+        if (pickSeqRef.current !== seq) return;
+        const resolved = createActiveTarget({
+          lat: latDeg,
+          lon: lonDeg,
+          name: geo.locationName,
+          extentKm: activeLocation.extentKm,
+          elevationM: geo.elevationM,
+          updatedFromStage: 'ORBITAL_COMMAND',
+          zoom: activeLocation.extentKm <= 3 ? 16 : 13.5,
+          pitch: 52,
+          bearing: 0,
+        });
+        resolved.utmZone = utm.zone;
+        setCandidateTarget(resolved);
+        setResolvingName(false);
+        if (autoSyncAllStages) {
+          onSelectTarget(resolved);
+        }
+      });
+    },
+    [activeLocation.extentKm, autoSyncAllStages, onSelectTarget]
+  );
+
+  const handleApplyTargetToAllStages = useCallback(() => {
+    orbitalAudio.playLockTone(523.25, 783.99);
+    const toCommit = candidateTarget ?? activeLocation;
+    onSelectTarget({
+      ...toCommit,
+      updatedFromStage: 'ORBITAL_COMMAND',
+    });
+  }, [candidateTarget, activeLocation, onSelectTarget]);
 
   useEffect(() => {
     let cancelled = false;
@@ -102,10 +198,17 @@ export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = (
   useEffect(() => {
     const satrec = satRecsRef.current.get(selectedSatId);
     if (satrec) {
-      setPassPrediction(computeNextPassCountdown(satrec, simTime, groundStation));
+      setPassPrediction(
+        computeNextPassCountdown(satrec, simTime, {
+          name: displayedTarget.name,
+          latDeg: displayedTarget.lat,
+          lonDeg: displayedTarget.lon,
+          altKm: displayedTarget.altKm,
+        })
+      );
       lastPassCalcMsRef.current = performance.now();
     }
-  }, [selectedSatId, groundStation]);
+  }, [selectedSatId, displayedTarget.lat, displayedTarget.lon, displayedTarget.altKm, displayedTarget.name]);
 
   const handleTelemetryTick = useCallback(
     (nextSimTime: Date, states: Map<string, SatelliteState>) => {
@@ -156,8 +259,9 @@ export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = (
         selectedSatId={selectedSatId}
         onSelectSat={handleSelectSat}
         groundStation={groundStation}
-        domainExtentKm={domainExtentKm}
-        onMoveGroundStation={onMoveGroundStation}
+        domainExtentKm={activeLocation.extentKm}
+        externalFocusKey={externalFocusKey}
+        onMoveGroundStation={handlePickGlobePoint}
         onDiveToDigitalTwin={onEnterDigitalTwin}
         diveRequest={diveRequest}
         timeMultiplier={timeMultiplier}
@@ -173,8 +277,19 @@ export const OrbitalCommandWorkspace: React.FC<OrbitalCommandWorkspaceProps> = (
         selectedSatId={selectedSatId}
         onSelectSat={handleSelectSat}
         groundStation={groundStation}
-        domainExtentKm={domainExtentKm}
-        onResetGroundStation={onResetGroundStation}
+        domainExtentKm={activeLocation.extentKm}
+        targetUtmFormatted={targetUtmFormatted}
+        targetElevationM={displayedTarget.elevationM}
+        resolvingTargetName={resolvingName}
+        autoSyncAllStages={autoSyncAllStages}
+        onToggleAutoSyncAllStages={onToggleAutoSyncAllStages}
+        hasUncommittedTarget={hasUncommittedTarget}
+        onApplyTargetToAllStages={handleApplyTargetToAllStages}
+        onResetGroundStation={() => {
+          setCandidateTarget(null);
+          setResolvingName(false);
+          onResetGroundStation();
+        }}
         onDiveToDigitalTwin={handleDiveTrigger}
         passPrediction={passPrediction}
         timeMultiplier={timeMultiplier}

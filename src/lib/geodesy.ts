@@ -83,10 +83,29 @@ export function localMetersToLatLon(
 ): { latDeg: number; lonDeg: number } {
   const latRad = (originLatDeg * Math.PI) / 180;
   const metersPerDegLat = 111132.95 - 559.82 * Math.cos(2 * latRad);
-  const metersPerDegLon = 111412.84 * Math.cos(latRad);
+  const metersPerDegLon = Math.max(1000, 111412.84 * Math.cos(latRad));
   return {
     latDeg: originLatDeg + northMeters / metersPerDegLat,
     lonDeg: originLonDeg + eastMeters / metersPerDegLon,
+  };
+}
+
+/**
+ * Exact inverse: converts target (latDeg, lonDeg) to local meters (eastMeters, northMeters)
+ * relative to (originLatDeg, originLonDeg).
+ */
+export function latLonToLocalMeters(
+  originLatDeg: number,
+  originLonDeg: number,
+  targetLatDeg: number,
+  targetLonDeg: number
+): { eastMeters: number; northMeters: number } {
+  const latRad = (originLatDeg * Math.PI) / 180;
+  const metersPerDegLat = 111132.95 - 559.82 * Math.cos(2 * latRad);
+  const metersPerDegLon = Math.max(1000, 111412.84 * Math.cos(latRad));
+  return {
+    eastMeters: (targetLonDeg - originLonDeg) * metersPerDegLon,
+    northMeters: (targetLatDeg - originLatDeg) * metersPerDegLat,
   };
 }
 

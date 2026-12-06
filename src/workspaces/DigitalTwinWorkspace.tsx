@@ -23,14 +23,16 @@ import {
   type SelectedTwinFeature,
   TWIN_WORLD_SIZE,
 } from '../lib/digitalTwinData';
-import { formatLatLon, latLonToUtm } from '../lib/geodesy';
+import { formatLatLon, latLonToUtm, localMetersToLatLon } from '../lib/geodesy';
 import { fbm2D, seededRandom } from '../lib/noise';
+import type { OsmFeatureCollection } from '../lib/osmOverpass';
 import type { ActiveLocation, ThemeMode } from '../types/workspace';
 
 export interface DigitalTwinWorkspaceProps {
   activeLocation: ActiveLocation;
   domainExtentKm: number;
   realPatch: RealTerrainPatch | null;
+  osmData: OsmFeatureCollection | null;
   patchLoading: boolean;
   hudHidden: boolean;
   theme: ThemeMode;
@@ -184,6 +186,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
   activeLocation,
   domainExtentKm,
   realPatch,
+  osmData,
   patchLoading,
   hudHidden,
   theme,
@@ -197,36 +200,58 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
         activeLocation.lat,
         activeLocation.lon,
         domainExtentKm,
-        realPatch
+        realPatch,
+        osmData
       ),
-    [activeLocation.lat, activeLocation.lon, domainExtentKm, realPatch]
+    [activeLocation.lat, activeLocation.lon, domainExtentKm, realPatch, osmData]
   );
 
   const [layers, setLayers] = useState<Record<LayerKey, LayerState>>({
-    buildings: { label: '3D Buildings (LoD2 PBR)', visible: true, opacity: 1.0, color: '#64748b' },
+    buildings: { label: '3D Buildings (OSM / LoD2)', visible: true, opacity: 1.0, color: '#64748b' },
     contours: { label: 'Terrain Elevation Contours', visible: true, opacity: 0.72, color: '#0284c7' },
     hydrology: { label: 'Hydrology & Flood Plane', visible: true, opacity: 0.85, color: '#0369a1' },
     roads: { label: 'Road & Transit Network', visible: true, opacity: 0.96, color: '#475569' },
     utilities: { label: 'Subsurface Utilities (Water/Power)', visible: false, opacity: 0.9, color: '#d97706' },
-    parcels: { label: 'Land-Use Zoning Parcels', visible: true, opacity: 0.42, color: '#059669' },
+    parcels: { label: 'Land-Use Zoning Parcels', visible: false, opacity: 0.42, color: '#059669' },
     sensors: { label: 'Live IoT Environmental Sensors', visible: true, opacity: 1.0, color: '#0891b2' },
   });
+
+  const makeCenterGroundFeature = (): SelectedTwinFeature => {
+    const utm = latLonToUtm(activeLocation.lat, activeLocation.lon);
+    return {
+      kind: 'GROUND',
+      data: {
+        id: 'AOI-TARGET-CENTER',
+        name: activeLocation.arabicName || activeLocation.name,
+        elevM: Number(twinData.centerElevM.toFixed(1)),
+        latDeg: activeLocation.lat,
+        lonDeg: activeLocation.lon,
+        utmFormatted: utm.formatted,
+      },
+    };
+  };
 
   const [floodMeters, setFloodMeters] = useState<number>(0);
   const [sunHour, setSunHour] = useState<number>(14.5);
   const [toolMode, setToolMode] = useState<ToolMode>('INSPECT');
-  const [selectedFeature, setSelectedFeature] = useState<SelectedTwinFeature>(() => ({
-    kind: 'BUILDING',
-    data: twinData.buildings[0],
-  }));
+  const [selectedFeature, setSelectedFeature] = useState<SelectedTwinFeature>(() => {
+    const b0 = twinData.buildings[0];
+    if (b0 && Math.hypot(b0.x, b0.z) < 12) {
+      return { kind: 'BUILDING', data: b0 };
+    }
+    return makeCenterGroundFeature();
+  });
 
   useEffect(() => {
-    if (twinData.buildings[0]) {
-      setSelectedFeature({ kind: 'BUILDING', data: twinData.buildings[0] });
+    const b0 = twinData.buildings[0];
+    if (b0 && Math.hypot(b0.x, b0.z) < 12) {
+      setSelectedFeature({ kind: 'BUILDING', data: b0 });
+    } else {
+      setSelectedFeature(makeCenterGroundFeature());
     }
     setMeasureData(null);
     setViewshedStats(null);
-  }, [twinData]);
+  }, [twinData, activeLocation.lat, activeLocation.lon, activeLocation.name, activeLocation.arabicName]);
   const [measureData, setMeasureData] = useState<MeasureReadout | null>(null);
   const [viewshedStats, setViewshedStats] = useState<{
     observerName: string;
@@ -395,6 +420,35 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     terrainMesh.receiveShadow = true;
     scene.add(terrainMesh);
 
+    // Exact Active Target Pin Beacon at world (0, centerElevUnits, 0) === (activeLocation.lat, activeLocation.lon)
+    const centerElevUnits = twinData.metersToUnits(twinData.centerElevM);
+    const targetPinGroup = new THREE.Group();
+    const targetRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.4, 2.0, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#10b981',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.95,
+      })
+    );
+    targetRing.rotation.x = -Math.PI / 2;
+    targetPinGroup.add(targetRing);
+    const targetStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.12, 11.5, 8),
+      new THREE.MeshBasicMaterial({ color: '#10b981' })
+    );
+    targetStem.position.y = 5.75;
+    targetPinGroup.add(targetStem);
+    const targetDiamond = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.85, 0),
+      new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+    );
+    targetDiamond.position.y = 12.4;
+    targetPinGroup.add(targetDiamond);
+    targetPinGroup.position.set(0, centerElevUnits + 0.14, 0);
+    scene.add(targetPinGroup);
+
     // 2. Terrain Elevation Contours
     const contourGroup = new THREE.Group();
     const contourGeo = new THREE.BufferGeometry();
@@ -434,48 +488,59 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     hydroGroup.add(nileWaterMesh);
     scene.add(hydroGroup);
 
-    // 4. Road Network & Bridges
+    // 4. Real OpenStreetMap Roads OR Procedural Bridges
     const roadGroup = new THREE.Group();
     const roadMat = new THREE.MeshStandardMaterial({
       color: '#334155',
       roughness: 0.78,
       transparent: true,
-      opacity: 0.96,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
     });
-    [-18, 22].forEach((bz) => {
-      const bridgeDeck = new THREE.Mesh(new THREE.BoxGeometry(128, 0.35, 3.2), roadMat);
-      bridgeDeck.position.set(0, 0.85, bz);
-      bridgeDeck.castShadow = true;
-      bridgeDeck.receiveShadow = true;
-      roadGroup.add(bridgeDeck);
-
-      const rx = nileCenterX(bz);
-      [-8.2, 8.2].forEach((px) => {
-        const pylon = new THREE.Mesh(
-          new THREE.BoxGeometry(0.55, 4.2, 0.65),
-          new THREE.MeshStandardMaterial({ color: '#e2e8f0', metalness: 0.6, roughness: 0.3 })
-        );
-        pylon.position.set(rx + px, 2.2, bz);
-        pylon.castShadow = true;
-        roadGroup.add(pylon);
+    if (twinData.hasRealOsmRoads) {
+      twinData.roads.forEach((road) => {
+        for (let i = 0; i < road.points.length - 1; i++) {
+          const [x0, y0, z0] = road.points[i];
+          const [x1, y1, z1] = road.points[i + 1];
+          const len = Math.hypot(x1 - x0, z1 - z0);
+          if (len < 0.05) continue;
+          const seg = new THREE.Mesh(
+            new THREE.BoxGeometry(road.widthUnits, 0.08, len + road.widthUnits * 0.35),
+            roadMat
+          );
+          seg.position.set((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+          seg.rotation.y = Math.atan2(x1 - x0, z1 - z0);
+          seg.receiveShadow = true;
+          roadGroup.add(seg);
+        }
       });
+    } else if (!twinData.isLiveDem) {
+      [-18, 22].forEach((bz) => {
+        const bridgeDeck = new THREE.Mesh(new THREE.BoxGeometry(128, 0.35, 3.2), roadMat);
+        bridgeDeck.position.set(0, 0.85, bz);
+        bridgeDeck.castShadow = true;
+        bridgeDeck.receiveShadow = true;
+        roadGroup.add(bridgeDeck);
 
-      const laneGlow = new THREE.Mesh(
-        new THREE.BoxGeometry(126, 0.04, 0.14),
-        new THREE.MeshBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.8 })
-      );
-      laneGlow.position.set(0, 1.04, bz);
-      roadGroup.add(laneGlow);
-    });
-    [-32, -16, 40].forEach((ax) => {
-      for (let gz = -64; gz < 64; gz += 8) {
-        const y0 = twinData.metersToUnits(twinData.sampleDemMeters(ax, gz));
-        const seg = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.08, 8.2), roadMat);
-        seg.position.set(ax, y0 + 0.04, gz + 4);
-        seg.receiveShadow = true;
-        roadGroup.add(seg);
-      }
-    });
+        const rx = nileCenterX(bz);
+        [-8.2, 8.2].forEach((px) => {
+          const pylon = new THREE.Mesh(
+            new THREE.BoxGeometry(0.55, 4.2, 0.65),
+            new THREE.MeshStandardMaterial({ color: '#e2e8f0', metalness: 0.6, roughness: 0.3 })
+          );
+          pylon.position.set(rx + px, 2.2, bz);
+          pylon.castShadow = true;
+          roadGroup.add(pylon);
+        });
+
+        const laneGlow = new THREE.Mesh(
+          new THREE.BoxGeometry(126, 0.04, 0.14),
+          new THREE.MeshBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.8 })
+        );
+        laneGlow.position.set(0, 1.04, bz);
+        roadGroup.add(laneGlow);
+      });
+    }
     scene.add(roadGroup);
 
     // 5. Subsurface Utilities
@@ -542,30 +607,51 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     });
     scene.add(parcelGroup);
 
-    // 7. High-Resolution PBR Buildings (Glass Curtain Wall + Mullion Facade Texture)
+    // 7. Real OSM Extruded Footprints OR Satellite-Guided LoD2 PBR Buildings
     const facadeTex = createFacadeTextures();
     const buildingGroup = new THREE.Group();
     const buildingMeshes = new Map<
       string,
       { mesh: THREE.Mesh; mat: THREE.MeshStandardMaterial; baseColor: THREE.Color }
     >();
+    const disposableGeos: THREE.BufferGeometry[] = [];
 
     twinData.buildings.forEach((b) => {
-      const baseColor = new THREE.Color('#f1f5f9');
+      const baseColor = new THREE.Color(b.isOsmReal ? '#f8fafc' : '#f1f5f9');
       const mat = new THREE.MeshStandardMaterial({
         color: baseColor.clone(),
-        map: facadeTex.map,
+        map: b.isOsmReal ? undefined : facadeTex.map,
         roughnessMap: facadeTex.roughnessMap,
-        roughness: 0.55,
-        metalness: 0.25,
+        roughness: b.isOsmReal ? 0.48 : 0.55,
+        metalness: b.isOsmReal ? 0.18 : 0.25,
         transparent: true,
         opacity: 1.0,
       });
-      const mesh = new THREE.Mesh(
-        new THREE.BoxGeometry(b.w, b.heightUnits, b.d),
-        mat
-      );
-      mesh.position.set(b.x, b.baseElevUnits + b.heightUnits / 2, b.z);
+
+      let mesh: THREE.Mesh;
+      if (b.footprintUnits && b.footprintUnits.length >= 3) {
+        const shape = new THREE.Shape();
+        b.footprintUnits.forEach(([ex, nz], idx) => {
+          if (idx === 0) shape.moveTo(ex, nz);
+          else shape.lineTo(ex, nz);
+        });
+        shape.closePath();
+        const extGeo = new THREE.ExtrudeGeometry(shape, {
+          depth: b.heightUnits,
+          bevelEnabled: false,
+        });
+        extGeo.rotateX(-Math.PI / 2);
+        extGeo.computeVertexNormals();
+        disposableGeos.push(extGeo);
+        mesh = new THREE.Mesh(extGeo, mat);
+        mesh.position.set(b.x, b.baseElevUnits, b.z);
+      } else {
+        const boxGeo = new THREE.BoxGeometry(b.w, b.heightUnits, b.d);
+        disposableGeos.push(boxGeo);
+        mesh = new THREE.Mesh(boxGeo, mat);
+        mesh.position.set(b.x, b.baseElevUnits + b.heightUnits / 2, b.z);
+      }
+
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       mesh.userData.feature = { kind: 'BUILDING', data: b } satisfies SelectedTwinFeature;
@@ -573,7 +659,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       clickableObjects.push(mesh);
       buildingMeshes.set(b.id, { mesh, mat, baseColor });
 
-      if (b.hasCrown) {
+      if (b.hasCrown && !b.isOsmReal) {
         const crown = new THREE.Mesh(
           new THREE.BoxGeometry(b.w * 0.65, 0.75, b.d * 0.65),
           mat
@@ -583,7 +669,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
         buildingGroup.add(crown);
       }
 
-      if (b.hasSolarRoof) {
+      if (b.hasSolarRoof && !b.isOsmReal) {
         const solar = new THREE.Mesh(
           new THREE.BoxGeometry(b.w * 0.52, 0.08, b.d * 0.52),
           new THREE.MeshStandardMaterial({
@@ -602,41 +688,43 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
     });
     scene.add(buildingGroup);
 
-    // 8. Green Riverbank Trees & Corniche Parkland (InstancedMesh for 60 FPS)
-    const treeCount = 190;
-    const trunkMesh = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.08, 0.11, 0.55, 6),
-      new THREE.MeshStandardMaterial({ color: '#78350f', roughness: 0.9 }),
-      treeCount
-    );
-    const canopyMesh = new THREE.InstancedMesh(
-      new THREE.DodecahedronGeometry(0.45, 1),
-      new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.8 }),
-      treeCount
-    );
-    trunkMesh.castShadow = true;
-    canopyMesh.castShadow = true;
-    const rand = seededRandom(2026);
-    const dummy = new THREE.Object3D();
-    for (let i = 0; i < treeCount; i++) {
-      const z = (rand() - 0.5) * 124;
-      const side = i % 2 === 0 ? -1 : 1;
-      const rx = nileCenterX(z);
-      const x = rx + side * (9.5 + rand() * 3.2);
-      const y = twinData.metersToUnits(twinData.sampleDemMeters(x, z));
-      const sc = 0.8 + rand() * 0.75;
+    // 8. Riverbank Trees only in procedural fallback mode (do not clutter real campus satellite drape)
+    if (!twinData.isLiveDem) {
+      const treeCount = 190;
+      const trunkMesh = new THREE.InstancedMesh(
+        new THREE.CylinderGeometry(0.08, 0.11, 0.55, 6),
+        new THREE.MeshStandardMaterial({ color: '#78350f', roughness: 0.9 }),
+        treeCount
+      );
+      const canopyMesh = new THREE.InstancedMesh(
+        new THREE.DodecahedronGeometry(0.45, 1),
+        new THREE.MeshStandardMaterial({ color: '#15803d', roughness: 0.8 }),
+        treeCount
+      );
+      trunkMesh.castShadow = true;
+      canopyMesh.castShadow = true;
+      const rand = seededRandom(2026);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < treeCount; i++) {
+        const z = (rand() - 0.5) * 124;
+        const side = i % 2 === 0 ? -1 : 1;
+        const rx = nileCenterX(z);
+        const x = rx + side * (9.5 + rand() * 3.2);
+        const y = twinData.metersToUnits(twinData.sampleDemMeters(x, z));
+        const sc = 0.8 + rand() * 0.75;
 
-      dummy.position.set(x, y + 0.25 * sc, z);
-      dummy.scale.setScalar(sc);
-      dummy.updateMatrix();
-      trunkMesh.setMatrixAt(i, dummy.matrix);
+        dummy.position.set(x, y + 0.25 * sc, z);
+        dummy.scale.setScalar(sc);
+        dummy.updateMatrix();
+        trunkMesh.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(x, y + 0.72 * sc, z);
-      dummy.scale.set(sc, sc * 1.15, sc);
-      dummy.updateMatrix();
-      canopyMesh.setMatrixAt(i, dummy.matrix);
+        dummy.position.set(x, y + 0.72 * sc, z);
+        dummy.scale.set(sc, sc * 1.15, sc);
+        dummy.updateMatrix();
+        canopyMesh.setMatrixAt(i, dummy.matrix);
+      }
+      scene.add(trunkMesh, canopyMesh);
     }
-    scene.add(trunkMesh, canopyMesh);
 
     // Selection Highlight Wireframe Box
     const highlightBox = new THREE.Mesh(
@@ -817,7 +905,34 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
         if (feat) {
           orbitalAudio.playClick(880);
           setSelectedFeature(feat);
+          return;
         }
+      }
+
+      // Ground / Satellite Surface Inspection anywhere on the DEM terrain
+      const terrainHits = raycaster.intersectObject(terrainMesh, false);
+      if (terrainHits.length > 0) {
+        const pt = terrainHits[0].point;
+        const { latDeg, lonDeg } = localMetersToLatLon(
+          twinData.originLat,
+          twinData.originLon,
+          pt.x * twinData.metersPerUnit,
+          -pt.z * twinData.metersPerUnit
+        );
+        const utm = latLonToUtm(latDeg, lonDeg);
+        const elevM = twinData.sampleDemMeters(pt.x, pt.z);
+        orbitalAudio.playClick(783.99);
+        setSelectedFeature({
+          kind: 'GROUND',
+          data: {
+            id: 'TERRAIN-PICK',
+            name: 'Inspected Ground Surface Point',
+            elevM: Number(elevM.toFixed(1)),
+            latDeg,
+            lonDeg,
+            utmFormatted: utm.formatted,
+          },
+        });
       }
     };
 
@@ -888,7 +1003,12 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       });
       sensorGroup.visible = L.sensors.visible;
 
-      nileWaterMesh.position.y = twinData.metersToUnits(twinData.baseDatumM + fMeters);
+      nileWaterMesh.position.y =
+        fMeters > 0.05 || !twinData.isLiveDem
+          ? twinData.metersToUnits(twinData.baseDatumM + fMeters)
+          : twinData.metersToUnits(twinData.baseDatumM - 1.2);
+      targetDiamond.rotation.y = t * 2.0;
+      targetRing.scale.setScalar(1 + Math.sin(t * 2.8) * 0.14);
 
       buildingMeshes.forEach((entry, bId) => {
         const isInundated = fMeters > 0.05 && fStats.affectedIds.has(bId);
@@ -952,6 +1072,7 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
       facadeTex.map.dispose();
       facadeTex.roughnessMap.dispose();
       rippleTex.dispose();
+      disposableGeos.forEach((g) => g.dispose());
       twinData.terrainTexture?.dispose();
       skyMat.dispose();
       controls.dispose();
@@ -1001,7 +1122,11 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
               </span>
               <span className="opacity-35">|</span>
               <span className="font-semibold">
-                UTM {centerUtm.formatted} • {domainExtentKm}×{domainExtentKm} km
+                {formatLatLon(activeLocation.lat, activeLocation.lon)} • UTM {centerUtm.formatted} •{' '}
+                {domainExtentKm}×{domainExtentKm} km
+                {twinData.hasRealOsmBuildings
+                  ? ` • ${twinData.buildings.length} Real OSM Buildings`
+                  : ''}
               </span>
             </div>
 
@@ -1323,6 +1448,33 @@ export const DigitalTwinWorkspace: React.FC<DigitalTwinWorkspaceProps> = ({
                       <div className="mt-1 font-bold text-emerald-700 dark:text-emerald-300">
                         AREA: {selectedFeature.data.areaM2.toLocaleString()} m²
                       </div>
+                    </div>
+                    <div className="studio-subcard font-mono-tabular space-y-1 rounded-md p-2 text-[10px]">
+                      <div>
+                        WGS84:{' '}
+                        {formatLatLon(
+                          selectedFeature.data.latDeg,
+                          selectedFeature.data.lonDeg
+                        )}
+                      </div>
+                      <div className="font-semibold text-blue-700 dark:text-sky-300">
+                        UTM: {selectedFeature.data.utmFormatted}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {selectedFeature.kind === 'GROUND' && (
+                  <div className="mt-2.5 space-y-2 text-xs">
+                    <div className="font-mono-tabular text-[10px] opacity-65">
+                      {selectedFeature.data.id}
+                    </div>
+                    <div className="text-sm font-bold">{selectedFeature.data.name}</div>
+                    <div className="studio-subcard font-mono-tabular flex items-center justify-between rounded-md p-2.5 text-[11px]">
+                      <span>DEM ELEVATION</span>
+                      <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                        {selectedFeature.data.elevM} m ASL
+                      </span>
                     </div>
                     <div className="studio-subcard font-mono-tabular space-y-1 rounded-md p-2 text-[10px]">
                       <div>

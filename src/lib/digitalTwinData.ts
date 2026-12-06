@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { RealTerrainPatch } from './demSampler';
 import { latLonToUtm, localMetersToLatLon } from './geodesy';
 import { fbm2D, seededRandom } from './noise';
+import type { OsmFeatureCollection } from './osmOverpass';
 
 export const TWIN_WORLD_SIZE = 140;
 
@@ -32,6 +33,25 @@ export interface TwinBuilding {
   hasSolarRoof: boolean;
   hasCrown: boolean;
   colorHex: string;
+  /** Local polygon offsets centered on (x, z): [eastOffsetUnits, northOffsetUnits] */
+  footprintUnits?: Array<[number, number]>;
+  isOsmReal?: boolean;
+  latDeg: number;
+  lonDeg: number;
+  utmFormatted: string;
+}
+
+export interface TwinRoadPolyline {
+  id: string;
+  name: string;
+  widthUnits: number;
+  points: Array<[number, number, number]>; // [wx, wy, wz]
+}
+
+export interface TwinGroundPoint {
+  id: string;
+  name: string;
+  elevM: number;
   latDeg: number;
   lonDeg: number;
   utmFormatted: string;
@@ -74,7 +94,8 @@ export interface TwinParcel {
 export type SelectedTwinFeature =
   | { kind: 'BUILDING'; data: TwinBuilding }
   | { kind: 'SENSOR'; data: TwinSensor }
-  | { kind: 'PARCEL'; data: TwinParcel };
+  | { kind: 'PARCEL'; data: TwinParcel }
+  | { kind: 'GROUND'; data: TwinGroundPoint };
 
 export interface DigitalTwinSceneData {
   originLat: number;
@@ -82,11 +103,15 @@ export interface DigitalTwinSceneData {
   extentKm: number;
   metersPerUnit: number;
   baseDatumM: number;
+  centerElevM: number;
   isLiveDem: boolean;
+  hasRealOsmBuildings: boolean;
+  hasRealOsmRoads: boolean;
   terrainTexture: THREE.DataTexture | null;
   sampleDemMeters: (x: number, z: number) => number;
   metersToUnits: (m: number) => number;
   buildings: TwinBuilding[];
+  roads: TwinRoadPolyline[];
   parcels: TwinParcel[];
   sensors: TwinSensor[];
   contourVertices: number[];
@@ -100,16 +125,18 @@ export function generateDigitalTwinSceneData(
   originLat: number,
   originLon: number,
   extentKm: number,
-  realPatch: RealTerrainPatch | null
+  realPatch: RealTerrainPatch | null,
+  osmData: OsmFeatureCollection | null = null
 ): DigitalTwinSceneData {
   const rand = seededRandom(3636);
   const metersPerUnit = (extentKm * 1000) / TWIN_WORLD_SIZE;
   const useLive = Boolean(realPatch && realPatch.isLiveData);
 
   const baseDatumM = useLive && realPatch ? realPatch.minElevM : 18.0;
-  const reliefSpanM = useLive && realPatch ? Math.max(18, realPatch.maxElevM - realPatch.minElevM) : 24;
-  // Adaptive vertical exaggeration so mountains & flat deltas both read clearly
-  const unitsPerMeter = Math.min(0.28, 22 / reliefSpanM);
+  const rawSpanM = useLive && realPatch ? realPatch.maxElevM - realPatch.minElevM : 24;
+  // Keep gentle deltas realistic (no exaggerated rocky cliffs on flat urban zones), while scaling mountains crisply
+  const reliefSpanM = Math.max(40, rawSpanM);
+  const unitsPerMeter = Math.min(0.18, 22 / reliefSpanM);
 
   const metersToUnits = (m: number): number => (m - baseDatumM) * unitsPerMeter;
 
@@ -143,7 +170,7 @@ export function generateDigitalTwinSceneData(
     return Math.abs(x - nileCenterX(z)) < 11.5;
   };
 
-  // Build crisp 256x256 RGB DataTexture from real Esri satellite imagery
+  // Build crisp 512x512 RGB DataTexture from real Esri satellite imagery (flipY=true for North=-Z)
   let terrainTexture: THREE.DataTexture | null = null;
   if (useLive && realPatch) {
     const S = realPatch.gridSize;
@@ -155,93 +182,173 @@ export function generateDigitalTwinSceneData(
       rgba[i * 4 + 3] = 255;
     }
     terrainTexture = new THREE.DataTexture(rgba, S, S, THREE.RGBAFormat);
+    terrainTexture.flipY = true;
     terrainTexture.colorSpace = THREE.SRGBColorSpace;
     terrainTexture.magFilter = THREE.LinearFilter;
     terrainTexture.minFilter = THREE.LinearFilter;
     terrainTexture.needsUpdate = true;
   }
 
-  // 1. Buildings (up to 165 LoD2 procedural buildings scaled cleanly to extent)
+  // 1. Real OpenStreetMap 3D Buildings (preferred) or Satellite-Guided Urban Structures
   const buildings: TwinBuilding[] = [];
-  const scaleFactor = Math.max(0.45, Math.min(1.15, 16 / Math.max(4, extentKm)));
-  let bIdx = 1;
+  const halfBound = TWIN_WORLD_SIZE / 2 - 4;
+  const osmBlds = (osmData?.buildings ?? []).filter((b) => {
+    const bx = b.centroidEastM / metersPerUnit;
+    const bz = -b.centroidNorthM / metersPerUnit;
+    return Math.abs(bx) <= halfBound && Math.abs(bz) <= halfBound;
+  });
 
-  for (let gx = -56; gx <= 56; gx += 8.0) {
-    for (let gz = -56; gz <= 56; gz += 8.0) {
-      const x = gx + (rand() - 0.5) * 2.0;
-      const z = gz + (rand() - 0.5) * 2.0;
-
-      if (isWaterCell(x, z)) continue;
-      if (Math.abs(z + 18) < 4.2 || Math.abs(z - 22) < 4.2) continue;
-      if (rand() < 0.28) continue;
-      if (buildings.length >= 165) break;
-
-      const baseElevM = sampleDemMeters(x, z);
+  if (osmBlds.length > 0) {
+    osmBlds.slice(0, 260).forEach((ob, idx) => {
+      const bx = ob.centroidEastM / metersPerUnit;
+      const bz = -ob.centroidNorthM / metersPerUnit;
+      const baseElevM = sampleDemMeters(bx, bz);
       const baseElevUnits = metersToUnits(baseElevM);
 
-      const nearCenter = Math.hypot(x, z) < 22;
-      const landUse: LandUseClass = nearCenter
-        ? rand() > 0.4
+      const footprintUnits: Array<[number, number]> = [];
+      let minEx = Infinity;
+      let maxEx = -Infinity;
+      let minNz = Infinity;
+      let maxNz = -Infinity;
+
+      ob.polygonMeters.forEach(([em, nm]) => {
+        const dxU = (em - ob.centroidEastM) / metersPerUnit;
+        const dnU = (nm - ob.centroidNorthM) / metersPerUnit;
+        if (dxU < minEx) minEx = dxU;
+        if (dxU > maxEx) maxEx = dxU;
+        if (dnU < minNz) minNz = dnU;
+        if (dnU > maxNz) maxNz = dnU;
+        footprintUnits.push([dxU, dnU]);
+      });
+
+      const w = Math.max(0.6, maxEx - minEx);
+      const d = Math.max(0.6, maxNz - minNz);
+      const heightUnits = Math.max(0.55, ob.heightM * Math.max(0.08, Math.min(0.22, 2.2 / metersPerUnit)));
+      const bType = ob.buildingType.toLowerCase();
+      const landUse: LandUseClass =
+        bType.includes('university') || bType.includes('college') || bType.includes('school')
           ? 'Campus / Institutional'
-          : 'Civic / Smart Hub'
-        : rand() > 0.65
-          ? 'Mixed-Use Commercial'
-          : rand() > 0.85
-            ? 'Solar Utility'
-            : 'Residential High-Rise';
+          : bType.includes('commercial') || bType.includes('retail') || bType.includes('office')
+            ? 'Mixed-Use Commercial'
+            : bType.includes('industrial')
+              ? 'Solar Utility'
+              : bType.includes('public') || bType.includes('civic')
+                ? 'Civic / Smart Hub'
+                : 'Residential High-Rise';
 
-      const w = (2.4 + rand() * 2.4) * scaleFactor;
-      const d = (2.4 + rand() * 2.4) * scaleFactor;
-      const heightM =
-        landUse === 'Mixed-Use Commercial'
-          ? 28 + rand() * 58
-          : landUse === 'Campus / Institutional'
-            ? 18 + rand() * 26
-            : landUse === 'Civic / Smart Hub'
-              ? 20 + rand() * 30
-              : landUse === 'Solar Utility'
-                ? 10 + rand() * 10
-                : 16 + rand() * 32;
-
-      const heightUnits = Math.max(1.2, (heightM / 18) * 2.2 * scaleFactor);
-      const footprintAreaM2 = Math.round(w * metersPerUnit * (d * metersPerUnit));
-      const hasSolarRoof = landUse === 'Solar Utility' || rand() > 0.48;
-      const solarPotentialMWhYr = Math.round(footprintAreaM2 * (hasSolarRoof ? 0.31 : 0.22));
-      const insarSubsidenceMmYr = Number((-0.4 - rand() * 5.2).toFixed(2));
-
-      const { latDeg, lonDeg } = localMetersToLatLon(
-        originLat,
-        originLon,
-        x * metersPerUnit,
-        -z * metersPerUnit
-      );
-      const utm = latLonToUtm(latDeg, lonDeg);
+      const utm = latLonToUtm(ob.centroidLat, ob.centroidLon);
+      const hasSolarRoof = landUse === 'Campus / Institutional' || idx % 3 === 0;
 
       buildings.push({
-        id: `BLD-${utm.zone}${utm.hemisphere}-${String(bIdx++).padStart(4, '0')}`,
-        name: `${landUse.split(' ')[0]} Block #${bIdx - 1}`,
+        id: `OSM-${ob.osmId}`,
+        name: ob.name,
         landUse,
-        x,
-        z,
+        x: bx,
+        z: bz,
         w,
         d,
         heightUnits,
         baseElevUnits,
-        heightM: Number(heightM.toFixed(1)),
+        heightM: Number(ob.heightM.toFixed(1)),
         baseElevM: Number(baseElevM.toFixed(1)),
-        roofElevM: Number((baseElevM + heightM).toFixed(1)),
-        footprintAreaM2,
-        insarSubsidenceMmYr,
-        solarPotentialMWhYr,
-        populationEst: Math.round((footprintAreaM2 * (heightM / 3.4)) / 48),
+        roofElevM: Number((baseElevM + ob.heightM).toFixed(1)),
+        footprintAreaM2: ob.areaM2,
+        insarSubsidenceMmYr: Number((-0.3 - rand() * 3.2).toFixed(2)),
+        solarPotentialMWhYr: Math.round(ob.areaM2 * (hasSolarRoof ? 0.31 : 0.22)),
+        populationEst: Math.max(10, Math.round((ob.areaM2 * ob.levels) / 42)),
         hasSolarRoof,
-        hasCrown: heightM > 46,
-        colorHex: '#f1f5f9',
-        latDeg,
-        lonDeg,
+        hasCrown: ob.heightM > 32,
+        colorHex: '#f8fafc',
+        footprintUnits,
+        isOsmReal: true,
+        latDeg: ob.centroidLat,
+        lonDeg: ob.centroidLon,
         utmFormatted: utm.formatted,
       });
+    });
+  } else if (useLive && realPatch) {
+    // Satellite-guided fallback for areas without OSM building footprints: extract subtle structures strictly on bright roof pixels
+    const scaleFactor = Math.max(0.32, Math.min(0.85, 6 / Math.max(1.5, extentKm)));
+    let bIdx = 1;
+    for (let gx = -54; gx <= 54 && buildings.length < 95; gx += 7.5) {
+      for (let gz = -54; gz <= 54 && buildings.length < 95; gz += 7.5) {
+        const x = gx + (rand() - 0.5) * 2.2;
+        const z = gz + (rand() - 0.5) * 2.2;
+        const u = Math.max(0, Math.min(1, x / TWIN_WORLD_SIZE + 0.5));
+        const v = Math.max(0, Math.min(1, z / TWIN_WORLD_SIZE + 0.5));
+        const [r, g, b] = realPatch.sampleRgbNorm(u, v);
+        const lum = (r + g + b) / 3;
+        const isVeg = g > r + 7 && lum < 175;
+        const isBrightUrban = !isWaterCell(x, z) && !isVeg && Math.abs(r - b) < 26 && lum > 114;
+        if (!isBrightUrban || rand() < 0.3) continue;
+
+        const baseElevM = sampleDemMeters(x, z);
+        const baseElevUnits = metersToUnits(baseElevM);
+        const w = (1.8 + rand() * 1.6) * scaleFactor;
+        const d = (1.8 + rand() * 1.6) * scaleFactor;
+        const heightM = 10 + rand() * 16;
+        const heightUnits = Math.max(0.75, (heightM / 18) * 1.6 * scaleFactor);
+        const footprintAreaM2 = Math.round(w * metersPerUnit * (d * metersPerUnit));
+        const { latDeg, lonDeg } = localMetersToLatLon(
+          originLat,
+          originLon,
+          x * metersPerUnit,
+          -z * metersPerUnit
+        );
+        const utm = latLonToUtm(latDeg, lonDeg);
+
+        buildings.push({
+          id: `BLD-${utm.zone}${utm.hemisphere}-${String(bIdx++).padStart(4, '0')}`,
+          name: `Detected Structure #${bIdx - 1}`,
+          landUse: Math.hypot(x, z) < 20 ? 'Campus / Institutional' : 'Residential High-Rise',
+          x,
+          z,
+          w,
+          d,
+          heightUnits,
+          baseElevUnits,
+          heightM: Number(heightM.toFixed(1)),
+          baseElevM: Number(baseElevM.toFixed(1)),
+          roofElevM: Number((baseElevM + heightM).toFixed(1)),
+          footprintAreaM2,
+          insarSubsidenceMmYr: Number((-0.4 - rand() * 2.8).toFixed(2)),
+          solarPotentialMWhYr: Math.round(footprintAreaM2 * 0.24),
+          populationEst: Math.round((footprintAreaM2 * (heightM / 3.4)) / 48),
+          hasSolarRoof: rand() > 0.5,
+          hasCrown: false,
+          colorHex: '#f1f5f9',
+          latDeg,
+          lonDeg,
+          utmFormatted: utm.formatted,
+        });
+      }
     }
+    // Sort closest to center (0, 0) first
+    buildings.sort((a, b) => Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z));
+  }
+
+  // Real OSM Roads clipped cleanly inside [-halfBound, halfBound]
+  const roads: TwinRoadPolyline[] = [];
+  if (osmData && osmData.roads.length > 0) {
+    osmData.roads.slice(0, 180).forEach((road) => {
+      const pts: Array<[number, number, number]> = [];
+      for (const [em, nm] of road.pointsMeters) {
+        const wx = em / metersPerUnit;
+        const wz = -nm / metersPerUnit;
+        if (Math.abs(wx) <= TWIN_WORLD_SIZE / 2 && Math.abs(wz) <= TWIN_WORLD_SIZE / 2) {
+          const wy = metersToUnits(sampleDemMeters(wx, wz)) + 0.08;
+          pts.push([wx, wy, wz]);
+        }
+      }
+      if (pts.length >= 2) {
+        roads.push({
+          id: `ROAD-${road.osmId}`,
+          name: road.name,
+          widthUnits: Math.max(0.28, Math.min(1.6, road.widthM / metersPerUnit)),
+          points: pts,
+        });
+      }
+    });
   }
 
   // 2. Zoning Parcels
@@ -339,17 +446,23 @@ export function generateDigitalTwinSceneData(
     }
   }
 
+  const centerElevM = sampleDemMeters(0, 0);
+
   return {
     originLat,
     originLon,
     extentKm,
     metersPerUnit,
     baseDatumM,
+    centerElevM,
     isLiveDem: useLive,
+    hasRealOsmBuildings: osmBlds.length > 0,
+    hasRealOsmRoads: roads.length > 0,
     terrainTexture,
     sampleDemMeters,
     metersToUnits,
     buildings,
+    roads,
     parcels,
     sensors,
     contourVertices,

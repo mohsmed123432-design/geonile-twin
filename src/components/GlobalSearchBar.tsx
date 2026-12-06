@@ -7,17 +7,17 @@ import {
   getSuggestedLandmarks,
   type SearchPlaceResult,
 } from '../lib/globalEoApis';
-import type { ActiveLocation, ThemeMode } from '../types/workspace';
+import { createActiveTarget, type ActiveTarget, type ThemeMode } from '../types/workspace';
 
 export interface GlobalSearchBarProps {
-  activeLocation: ActiveLocation;
-  onSelectLocation: (loc: ActiveLocation) => void;
+  activeLocation: ActiveTarget;
+  onSelectLocation: (loc: ActiveTarget) => void;
   domainExtentKm: number;
   onChangeExtentKm: (km: number) => void;
   theme: ThemeMode;
 }
 
-const EXTENT_PRESETS = [5, 16, 20, 50, 100];
+const EXTENT_PRESETS = [1, 2, 5, 16, 20, 50, 100];
 
 export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({
   activeLocation,
@@ -132,15 +132,23 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({
     orbitalAudio.playStageTransition();
     setQuery(item.name);
     setOpenDropdown(false);
-    onSelectLocation({
-      name: item.name,
-      lat: item.lat,
-      lon: item.lon,
-      zoom: item.zoom ?? 14,
-      pitch: 50,
-      bearing: 0,
-      altKm: 0.08,
-    });
+    const nextExtent = item.defaultExtentKm ?? domainExtentKm;
+    if (item.defaultExtentKm && item.defaultExtentKm !== domainExtentKm) {
+      onChangeExtentKm(item.defaultExtentKm);
+    }
+    onSelectLocation(
+      createActiveTarget({
+        name: item.name,
+        arabicName: item.name,
+        lat: item.lat,
+        lon: item.lon,
+        zoom: item.zoom ?? (nextExtent <= 2 ? 17 : 14),
+        pitch: 52,
+        bearing: 0,
+        extentKm: nextExtent,
+        updatedFromStage: 'SEARCH',
+      })
+    );
   };
 
   return (
@@ -363,7 +371,7 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({
             </div>
             <input
               type="range"
-              min={2}
+              min={1}
               max={200}
               step={1}
               value={domainExtentKm}
@@ -371,7 +379,7 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({
               className="mt-2.5 h-1.5 w-full cursor-pointer accent-blue-600"
             />
             <div className="font-mono-tabular mt-1 flex justify-between text-[10px] opacity-65">
-              <span>2 km (Local)</span>
+              <span>1 km (Campus)</span>
               <span>Area: {(domainExtentKm * domainExtentKm).toLocaleString()} km²</span>
               <span>200 km</span>
             </div>

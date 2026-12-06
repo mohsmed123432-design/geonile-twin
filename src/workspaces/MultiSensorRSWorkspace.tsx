@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { orbitalAudio } from '../lib/audio';
 import type { RealTerrainPatch } from '../lib/demSampler';
-import { latLonToUtm, localMetersToLatLon } from '../lib/geodesy';
+import { formatLatLon, latLonToUtm, localMetersToLatLon } from '../lib/geodesy';
 import {
   buildMultiSensorDataCube,
   type PixelSample,
@@ -210,7 +210,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
   const [lulcEnabled, setLulcEnabled] = useState<boolean>(false);
   const [relief3D, setRelief3D] = useState<boolean>(false);
   const [pixelSample, setPixelSample] = useState<PixelSample>(() =>
-    dataCube.samplePixel(0.38, 0.45)
+    dataCube.samplePixel(0.5, 0.5)
   );
 
   const stateRef = useRef({
@@ -222,7 +222,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
     lulcEnabled,
     relief3D,
     theme,
-    cursorUv: new THREE.Vector2(0.38, 0.45),
+    cursorUv: new THREE.Vector2(0.5, 0.5),
   });
   stateRef.current.leftMode = leftMode;
   stateRef.current.rightMode = rightMode;
@@ -277,7 +277,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
         uSplitPos: { value: 0.5 },
         uSpeckleFilter: { value: 1 },
         uLulcOpacity: { value: 0 },
-        uCursorUv: { value: new THREE.Vector2(0.38, 0.45) },
+        uCursorUv: { value: new THREE.Vector2(0.5, 0.5) },
       },
     });
     const rasterMesh = new THREE.Mesh(planeGeo, rsMat);
@@ -295,6 +295,33 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
       new THREE.LineBasicMaterial({ color: '#64748b' })
     );
     scene.add(frameOutline);
+
+    // Exact Active Target Center Beacon at world (0, y, 0) === (activeLocation.lat, activeLocation.lon)
+    const centerBeacon = new THREE.Group();
+    const beaconRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.24, 0.34, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#10b981',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+      })
+    );
+    beaconRing.rotation.x = -Math.PI / 2;
+    centerBeacon.add(beaconRing);
+    const beaconStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.022, 0.022, 0.9, 8),
+      new THREE.MeshBasicMaterial({ color: '#10b981' })
+    );
+    beaconStem.position.y = 0.45;
+    centerBeacon.add(beaconStem);
+    const beaconDiamond = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.14, 0),
+      new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+    );
+    beaconDiamond.position.y = 0.98;
+    centerBeacon.add(beaconDiamond);
+    scene.add(centerBeacon);
 
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
@@ -346,6 +373,10 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
         0.1
       );
       rsMat.uniforms.uCursorUv.value.copy(st.cursorUv);
+      const tSec = performance.now() / 1000;
+      beaconDiamond.rotation.y = tSec * 2.0;
+      beaconRing.scale.setScalar(1 + Math.sin(tSec * 3.0) * 0.14);
+      centerBeacon.position.y = st.relief3D ? 0.5 : 0.04;
 
       controls.update();
       renderer.render(scene, camera);
@@ -379,16 +410,17 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
     };
   }, []);
 
-  // Swap shader textures smoothly when location/extent updates
+  // Swap shader textures & re-center target crosshair cleanly when location/extent updates
   useEffect(() => {
     const mat = rsMatRef.current;
+    stateRef.current.cursorUv.set(0.5, 0.5);
     if (mat) {
       mat.uniforms.uBands1.value = dataCube.texBands1;
       mat.uniforms.uBands2.value = dataCube.texBands2;
       mat.uniforms.uRadarAi.value = dataCube.texRadarAi;
       mat.uniforms.uDemTex.value = dataCube.texDem;
-      setPixelSample(dataCube.samplePixel(stateRef.current.cursorUv.x, 1 - stateRef.current.cursorUv.y));
     }
+    setPixelSample(dataCube.samplePixel(0.5, 0.5));
     return () => {
       dataCube.texBands1.dispose();
       dataCube.texBands2.dispose();
@@ -397,7 +429,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
     };
   }, [dataCube]);
 
-  const pixelUtm = useMemo(() => {
+  const pixelGeo = useMemo(() => {
     const eastM = (pixelSample.u - 0.5) * domainExtentKm * 1000;
     const northM = (0.5 - pixelSample.v) * domainExtentKm * 1000;
     const { latDeg, lonDeg } = localMetersToLatLon(
@@ -406,7 +438,10 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
       eastM,
       northM
     );
-    return latLonToUtm(latDeg, lonDeg);
+    return {
+      wgs84: formatLatLon(latDeg, lonDeg),
+      utm: latLonToUtm(latDeg, lonDeg),
+    };
   }, [pixelSample, activeLocation.lat, activeLocation.lon, domainExtentKm]);
 
   const buildCurvePath = (vals: number[]) =>
@@ -662,8 +697,11 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                     DETECTED LAND COVER
                   </div>
                   <div className="text-sm font-bold">{pixelSample.lulcName}</div>
+                  <div className="font-mono-tabular mt-0.5 text-[10px] opacity-80">
+                    {pixelGeo.wgs84}
+                  </div>
                   <div className="font-mono-tabular mt-0.5 text-[10px] font-semibold text-blue-700 dark:text-sky-300">
-                    UTM: {pixelUtm.formatted}
+                    UTM: {pixelGeo.utm.formatted}
                   </div>
                 </div>
 

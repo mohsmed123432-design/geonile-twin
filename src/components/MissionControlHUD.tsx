@@ -3,12 +3,15 @@ import {
   Activity,
   ArrowRight,
   Camera,
+  CheckCircle2,
   Clock,
   Crosshair,
   Globe,
+  Loader2,
   Radio,
   RotateCcw,
   Satellite,
+  Target,
 } from 'lucide-react';
 import { SATELLITE_FLEET, type TleRecord } from '../data/satellites';
 import type { VisionMode } from '../lib/earthShaders';
@@ -27,6 +30,13 @@ export interface MissionControlHUDProps {
   onSelectSat: (id: string) => void;
   groundStation: GroundStation;
   domainExtentKm: number;
+  targetUtmFormatted: string;
+  targetElevationM: number | null;
+  resolvingTargetName: boolean;
+  autoSyncAllStages: boolean;
+  onToggleAutoSyncAllStages: () => void;
+  hasUncommittedTarget: boolean;
+  onApplyTargetToAllStages: () => void;
   onResetGroundStation: () => void;
   onDiveToDigitalTwin: () => void;
   passPrediction: PassPrediction | null;
@@ -75,6 +85,13 @@ export const MissionControlHUD: React.FC<MissionControlHUDProps> = ({
   onSelectSat,
   groundStation,
   domainExtentKm,
+  targetUtmFormatted,
+  targetElevationM,
+  resolvingTargetName,
+  autoSyncAllStages,
+  onToggleAutoSyncAllStages,
+  hasUncommittedTarget,
+  onApplyTargetToAllStages,
   onResetGroundStation,
   onDiveToDigitalTwin,
   passPrediction,
@@ -359,30 +376,53 @@ export const MissionControlHUD: React.FC<MissionControlHUDProps> = ({
             </button>
           </div>
 
-          {/* Ground Station Link, Pass Radar & Dive */}
+          {/* Ground Station Link, Pass Radar & Target Sync */}
           <div className="studio-panel rounded-lg p-3.5">
             <div className="flex items-center justify-between border-b border-slate-300/40 pb-2 dark:border-slate-800/80">
               <span className="font-mono-tabular flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em]">
                 <Radio className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
-                GROUND STATION RADAR
+                GROUND TARGET &amp; RADAR
               </span>
-              <button
-                onClick={onResetGroundStation}
-                title="Reset Ground Target to BWCP Obour Campus"
-                className="studio-subcard flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition hover:border-blue-400"
-              >
-                <RotateCcw className="h-2.5 w-2.5" />
-                OBOUR
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  onClick={onToggleAutoSyncAllStages}
+                  title="Automatically sync Globe clicks across Stages 02–05"
+                  className={`font-mono-tabular rounded border px-1.5 py-0.5 text-[9px] font-bold transition ${
+                    autoSyncAllStages
+                      ? 'border-emerald-600 bg-emerald-600 text-white'
+                      : 'studio-subcard opacity-75'
+                  }`}
+                >
+                  AUTO-SYNC {autoSyncAllStages ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  onClick={onResetGroundStation}
+                  title="Reset Ground Target to BWCP Obour Campus"
+                  className="studio-subcard flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold transition hover:border-blue-400"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  OBOUR
+                </button>
+              </div>
             </div>
 
-            <div className="mt-2 flex items-center justify-between text-xs">
-              <span className="max-w-[165px] truncate font-bold text-blue-700 dark:text-sky-300">
-                {groundStation.name}
+            <div className="mt-2 flex items-center justify-between gap-2 text-xs">
+              <span className="flex max-w-[175px] items-center gap-1 truncate font-bold text-blue-700 dark:text-sky-300">
+                {resolvingTargetName && <Loader2 className="h-3 w-3 shrink-0 animate-spin" />}
+                <span className="truncate">{groundStation.name}</span>
               </span>
               <span className="font-mono-tabular text-[10px] opacity-75">
                 {formatCoord(groundStation.latDeg, 'N', 'S')},{' '}
                 {formatCoord(groundStation.lonDeg, 'E', 'W')}
+              </span>
+            </div>
+
+            <div className="studio-subcard font-mono-tabular mt-1.5 flex items-center justify-between rounded px-2 py-1 text-[9.5px]">
+              <span className="font-semibold text-blue-700 dark:text-sky-300">
+                UTM {targetUtmFormatted}
+              </span>
+              <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                {targetElevationM !== null ? `${targetElevationM.toFixed(0)} m ASL` : `${domainExtentKm} km`}
               </span>
             </div>
 
@@ -392,6 +432,29 @@ export const MissionControlHUD: React.FC<MissionControlHUDProps> = ({
                 {domainExtentKm} × {domainExtentKm} km ({(domainExtentKm * domainExtentKm).toLocaleString()} km²)
               </span>
             </div>
+
+            <button
+              onClick={onApplyTargetToAllStages}
+              className={`font-mono-tabular mt-2 flex w-full items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[10.5px] font-bold transition ${
+                hasUncommittedTarget
+                  ? 'border-blue-600 bg-blue-600 text-white shadow-sm hover:bg-blue-700 animate-pulse'
+                  : isDay
+                    ? 'border-blue-500/45 bg-blue-50 text-blue-800 hover:bg-blue-100'
+                    : 'border-sky-400/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+              }`}
+            >
+              {hasUncommittedTarget ? (
+                <>
+                  <Target className="h-3.5 w-3.5" />
+                  APPLY TARGET TO STAGES 02–05
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                  SYNCED ACROSS STAGES 01–05
+                </>
+              )}
+            </button>
 
             <div className="font-mono-tabular mt-2 grid grid-cols-3 gap-1.5 text-center text-xs">
               <div className="studio-subcard rounded p-1.5">

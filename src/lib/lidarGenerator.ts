@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { RealTerrainPatch } from './demSampler';
 import { fbm2D, ridgedFbm2D, seededRandom } from './noise';
+import type { OsmFeatureCollection } from './osmOverpass';
 
 export const LIDAR_TOTAL_POINTS = 220000;
 export const LIDAR_WORLD_SPAN = 120; // -60..+60 world units
@@ -30,17 +31,20 @@ export interface LidarCloudData {
   intensities: Float32Array;
   minElevM: number;
   maxElevM: number;
+  centerWorldY: number;
+  osmBuildingsCount: number;
   extentKm: number;
   isLiveDem: boolean;
 }
 
 /**
- * Generates 220,000 multi-return LiDAR points anchored to real AWS Terrarium DEM
- * & Esri satellite surface classes for any (lat, lon, extentKm).
+ * Generates 220,000 multi-return LiDAR points anchored to real AWS Terrarium DEM,
+ * Esri satellite surface classes, and real OpenStreetMap building footprints for any (lat, lon, extentKm).
  */
 export function generateLidarPointCloud(
   extentKm: number,
-  realPatch: RealTerrainPatch | null
+  realPatch: RealTerrainPatch | null,
+  osmData: OsmFeatureCollection | null = null
 ): LidarCloudData {
   const N = LIDAR_TOTAL_POINTS;
   const positions = new Float32Array(N * 3);
@@ -51,11 +55,13 @@ export function generateLidarPointCloud(
 
   const rand = seededRandom(7788);
   const useLive = Boolean(realPatch && realPatch.isLiveData);
+  const metersPerWorld = (extentKm * 1000) / LIDAR_WORLD_SPAN;
 
   const minGroundM = realPatch?.minElevM ?? 8;
   const maxGroundM = realPatch?.maxElevM ?? 54;
-  const groundSpanM = Math.max(30, maxGroundM - minGroundM);
-  const verticalVisualScale = 28 / groundSpanM; // Maps terrain relief cleanly into 0..28 world units
+  // Realistic vertical scale without exaggerating gentle urban deltas into spiky mountains
+  const groundSpanM = Math.max(25, maxGroundM - minGroundM);
+  const verticalVisualScale = Math.min(0.42, 22 / groundSpanM);
 
   const sampleGroundM = (wx: number, wz: number): { elevM: number; isWater: boolean; isVeg: boolean; isUrban: boolean } => {
     const u = Math.max(0, Math.min(1, wx / LIDAR_WORLD_SPAN + 0.5));
@@ -128,12 +134,20 @@ export function generateLidarPointCloud(
     }
   }
 
-  // Ensure buildings & trees always populate even in uniform desert/mountain sites
-  while (urbanSeeds.length < 18) {
-    const wx = (rand() - 0.5) * 85;
-    const wz = (rand() - 0.5) * 85;
-    const g = sampleGroundM(wx, wz);
-    if (!g.isWater) urbanSeeds.push({ x: wx, z: wz, baseM: g.elevM });
+  // Ensure vegetation populates even in sparse arid areas; only invent fallback urban seeds if NO OSM buildings exist
+  const osmBlds = (osmData?.buildings ?? []).filter((b) => {
+    const wx = b.centroidEastM / metersPerWorld;
+    const wz = -b.centroidNorthM / metersPerWorld;
+    return Math.abs(wx) <= 56 && Math.abs(wz) <= 56;
+  });
+
+  if (osmBlds.length === 0) {
+    while (urbanSeeds.length < 18) {
+      const wx = (rand() - 0.5) * 85;
+      const wz = (rand() - 0.5) * 85;
+      const g = sampleGroundM(wx, wz);
+      if (!g.isWater) urbanSeeds.push({ x: wx, z: wz, baseM: g.elevM });
+    }
   }
   while (vegSeeds.length < 110) {
     const wx = (rand() - 0.5) * 106;
@@ -142,88 +156,133 @@ export function generateLidarPointCloud(
     if (!g.isWater) vegSeeds.push({ x: wx, z: wz, baseM: g.elevM });
   }
 
-  // 2. Multi-Story Urban Structures & Landmarks (44,000 pts)
-  const bPointsEach = Math.floor(44000 / urbanSeeds.length);
-  urbanSeeds.forEach((b) => {
-    const bw = (4.5 + rand() * 6.0) * featureScale;
-    const bd = (4.5 + rand() * 6.0) * featureScale;
-    const bhM = 16 + rand() * 34;
-    const bhWorld = Math.max(3.5, Math.min(18, bhM * 0.38 * featureScale));
-
-    for (let i = 0; i < bPointsEach; i++) {
-      const face = rand();
-      let px = b.x;
-      let pz = b.z;
-      let hFrac = 1.0;
-      let inten = 0.78;
-
-      if (face < 0.58) {
-        px += (rand() - 0.5) * bw;
-        pz += (rand() - 0.5) * bd;
-        hFrac = 1.0;
-      } else {
-        const side = Math.floor(rand() * 4);
-        hFrac = rand();
-        if (side === 0) {
-          px = b.x - bw / 2;
-          pz += (rand() - 0.5) * bd;
-        } else if (side === 1) {
-          px = b.x + bw / 2;
-          pz += (rand() - 0.5) * bd;
-        } else if (side === 2) {
-          pz = b.z - bd / 2;
-          px += (rand() - 0.5) * bw;
-        } else {
-          pz = b.z + bd / 2;
-          px += (rand() - 0.5) * bw;
-        }
-        inten = 0.56 + rand() * 0.24;
-      }
-      pushPoint(px, b.baseM + hFrac * bhM, pz, 6, inten, hFrac * bhWorld);
-    }
-  });
-
-  // 3. High-Voltage Lattice Towers & Catenary Powerlines spanning real terrain (14,000 pts)
-  const pylonZs = [-48, -16, 16, 48];
-  const pylonX = 36;
-  pylonZs.forEach((pz) => {
-    const baseM = sampleGroundM(pylonX, pz).elevM;
-    for (let i = 0; i < 1100; i++) {
-      const hf = rand();
-      const taper = 1 - hf * 0.65;
-      const lx = (rand() > 0.5 ? 1 : -1) * 1.6 * taper;
-      const lz = (rand() > 0.5 ? 1 : -1) * 1.6 * taper;
-      pushPoint(
-        pylonX + lx + (rand() - 0.5) * 0.25,
-        baseM + hf * 32,
-        pz + lz + (rand() - 0.5) * 0.25,
-        14,
-        0.92,
-        hf * 11.5
+  // 2. Real OSM Buildings (CLS 6) OR Satellite-Seeded Structures (50,000 pts)
+  const totalBuildingPts = 50000;
+  if (osmBlds.length > 0) {
+    const selectedBlds = osmBlds.slice(0, 140);
+    const ptsEach = Math.max(60, Math.floor(totalBuildingPts / selectedBlds.length));
+    selectedBlds.forEach((b) => {
+      const polyW = b.polygonMeters.map(
+        ([e, n]) => [e / metersPerWorld, -n / metersPerWorld] as [number, number]
       );
-    }
-  });
-  for (let s = 0; s < pylonZs.length - 1; s++) {
-    const z0 = pylonZs[s];
-    const z1 = pylonZs[s + 1];
-    const b0 = sampleGroundM(pylonX, z0).elevM + 28;
-    const b1 = sampleGroundM(pylonX, z1).elevM + 28;
-    [-2.8, 0, 2.8].forEach((xOff) => {
-      for (let i = 0; i < 1050; i++) {
-        const u = rand();
-        const wz = z0 + (z1 - z0) * u;
-        const sagM = Math.sin(u * Math.PI) * 4.5;
-        const sagW = Math.sin(u * Math.PI) * 1.6;
+      if (polyW.length < 3) return;
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      polyW.forEach(([px, pz]) => {
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (pz < minZ) minZ = pz;
+        if (pz > maxZ) maxZ = pz;
+      });
+      const cx = (minX + maxX) / 2;
+      const cz = (minZ + maxZ) / 2;
+      const baseM = sampleGroundM(cx, cz).elevM;
+      const bhWorld = Math.max(1.2, Math.min(18, b.heightM / Math.max(2.8, metersPerWorld * 0.45)));
+
+      for (let i = 0; i < ptsEach; i++) {
+        const edgeIdx = Math.floor(rand() * polyW.length);
+        const [x0, z0] = polyW[edgeIdx];
+        const [x1, z1] = polyW[(edgeIdx + 1) % polyW.length];
+        const s = rand();
+        if (rand() < 0.62) {
+          // Roof return inside triangle fan (centroid -> edge)
+          const rSqrt = Math.sqrt(rand());
+          const rx = cx + rSqrt * (x0 + (x1 - x0) * s - cx);
+          const rz = cz + rSqrt * (z0 + (z1 - z0) * s - cz);
+          pushPoint(rx, baseM + b.heightM, rz, 6, 0.78 + rand() * 0.16, bhWorld);
+        } else {
+          // Vertical wall return along true building edge
+          const hFrac = rand();
+          const wx = x0 + (x1 - x0) * s;
+          const wz = z0 + (z1 - z0) * s;
+          pushPoint(wx, baseM + hFrac * b.heightM, wz, 6, 0.56 + rand() * 0.24, hFrac * bhWorld);
+        }
+      }
+    });
+  } else if (urbanSeeds.length > 0) {
+    const bPointsEach = Math.floor(totalBuildingPts / urbanSeeds.length);
+    urbanSeeds.forEach((b) => {
+      const bw = (4.5 + rand() * 6.0) * featureScale;
+      const bd = (4.5 + rand() * 6.0) * featureScale;
+      const bhM = 12 + rand() * 24;
+      const bhWorld = Math.max(2.2, Math.min(14, bhM * 0.32 * featureScale));
+
+      for (let i = 0; i < bPointsEach; i++) {
+        const face = rand();
+        let px = b.x;
+        let pz = b.z;
+        let hFrac = 1.0;
+        let inten = 0.78;
+
+        if (face < 0.58) {
+          px += (rand() - 0.5) * bw;
+          pz += (rand() - 0.5) * bd;
+          hFrac = 1.0;
+        } else {
+          const side = Math.floor(rand() * 4);
+          hFrac = rand();
+          if (side === 0) {
+            px = b.x - bw / 2;
+            pz += (rand() - 0.5) * bd;
+          } else if (side === 1) {
+            px = b.x + bw / 2;
+            pz += (rand() - 0.5) * bd;
+          } else if (side === 2) {
+            pz = b.z - bd / 2;
+            px += (rand() - 0.5) * bw;
+          } else {
+            pz = b.z + bd / 2;
+            px += (rand() - 0.5) * bw;
+          }
+          inten = 0.56 + rand() * 0.24;
+        }
+        pushPoint(px, b.baseM + hFrac * bhM, pz, 6, inten, hFrac * bhWorld);
+      }
+    });
+  }
+
+  // 3. Corridor Powerlines (CLS 14) ONLY at local urban corridor scale (<= 8 km) without OSM clutter
+  if (extentKm <= 8) {
+    const pylonZs = [-46, -15, 15, 46];
+    const pylonX = 40;
+    pylonZs.forEach((pz) => {
+      const baseM = sampleGroundM(pylonX, pz).elevM;
+      for (let i = 0; i < 900; i++) {
+        const hf = rand();
+        const taper = 1 - hf * 0.65;
+        const lx = (rand() > 0.5 ? 1 : -1) * 1.4 * taper;
+        const lz = (rand() > 0.5 ? 1 : -1) * 1.4 * taper;
         pushPoint(
-          pylonX + xOff + (rand() - 0.5) * 0.08,
-          b0 + (b1 - b0) * u - sagM,
-          wz,
+          pylonX + lx + (rand() - 0.5) * 0.2,
+          baseM + hf * 24,
+          pz + lz + (rand() - 0.5) * 0.2,
           14,
-          0.98,
-          10.2 - sagW
+          0.92,
+          hf * 8.2
         );
       }
     });
+    for (let s = 0; s < pylonZs.length - 1; s++) {
+      const z0 = pylonZs[s];
+      const z1 = pylonZs[s + 1];
+      const b0 = sampleGroundM(pylonX, z0).elevM + 21;
+      const b1 = sampleGroundM(pylonX, z1).elevM + 21;
+      [-2.2, 0, 2.2].forEach((xOff) => {
+        for (let i = 0; i < 850; i++) {
+          const u = rand();
+          const wz = z0 + (z1 - z0) * u;
+          const sagM = Math.sin(u * Math.PI) * 3.5;
+          const sagW = Math.sin(u * Math.PI) * 1.2;
+          pushPoint(
+            pylonX + xOff + (rand() - 0.5) * 0.08,
+            b0 + (b1 - b0) * u - sagM,
+            wz,
+            14,
+            0.98,
+            7.4 - sagW
+          );
+        }
+      });
+    }
   }
 
   // 4. Multi-Return Vegetation Canopies (fill remaining up to 220,000 pts)
@@ -270,6 +329,9 @@ export function generateLidarPointCloud(
   geometry.setAttribute('aClass', new THREE.BufferAttribute(outCls, 1));
   geometry.setAttribute('aIntensity', new THREE.BufferAttribute(outInten, 1));
 
+  const centerElevM = sampleGroundM(0, 0).elevM;
+  const centerWorldY = 2.0 + (centerElevM - minGroundM) * verticalVisualScale;
+
   return {
     geometry,
     positions: outPos,
@@ -278,6 +340,8 @@ export function generateLidarPointCloud(
     intensities: outInten,
     minElevM,
     maxElevM,
+    centerWorldY,
+    osmBuildingsCount: osmBlds.length,
     extentKm,
     isLiveDem: useLive,
   };

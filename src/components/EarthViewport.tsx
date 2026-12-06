@@ -29,6 +29,7 @@ export interface EarthViewportProps {
   onSelectSat: (id: string) => void;
   groundStation: GroundStation;
   domainExtentKm: number;
+  externalFocusKey?: string;
   onMoveGroundStation: (latDeg: number, lonDeg: number) => void;
   onDiveToDigitalTwin: () => void;
   diveRequest: number;
@@ -128,6 +129,7 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
   onSelectSat,
   groundStation,
   domainExtentKm,
+  externalFocusKey,
   onMoveGroundStation,
   onDiveToDigitalTwin,
   diveRequest,
@@ -143,6 +145,7 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
     selectedSatId,
     groundStation,
     domainExtentKm,
+    externalFocusKey,
     diveRequest,
     timeMultiplier,
     chaseCamLocked,
@@ -156,6 +159,7 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
     selectedSatId,
     groundStation,
     domainExtentKm,
+    externalFocusKey,
     diveRequest,
     timeMultiplier,
     chaseCamLocked,
@@ -177,7 +181,13 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
     scene.background = new THREE.Color('#02050d');
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 400);
-    camera.position.set(16.5, 9.5, 18.5);
+    const initStationDir = geodeticToThree(
+      propsRef.current.groundStation.latDeg,
+      propsRef.current.groundStation.lonDeg,
+      0
+    ).normalize();
+    camera.position.copy(initStationDir).multiplyScalar(25.5);
+    camera.position.y += 4.2;
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -358,25 +368,37 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
     );
     swathGroup.add(swathFootprintPoly);
 
-    // Ground Station Beacon Group
+    // Ground Station Beacon Group (Glowing Pin + Radial Stem + Reticle)
     const stationGroup = new THREE.Group();
     scene.add(stationGroup);
     const stationCore = new THREE.Mesh(
-      new THREE.SphereGeometry(0.09, 16, 16),
-      new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+      new THREE.SphereGeometry(0.11, 16, 16),
+      new THREE.MeshBasicMaterial({ color: '#10b981' })
     );
     stationGroup.add(stationCore);
+    const stationStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.018, 0.018, 0.72, 8),
+      new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+    );
+    stationStem.position.set(0, 0.36, 0);
+    stationGroup.add(stationStem);
+    const stationHead = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.13, 0),
+      new THREE.MeshBasicMaterial({ color: '#34d399' })
+    );
+    stationHead.position.set(0, 0.76, 0);
+    stationGroup.add(stationHead);
     const stationHitMesh = new THREE.Mesh(
       new THREE.SphereGeometry(0.55, 12, 12),
       new THREE.MeshBasicMaterial({ visible: false })
     );
     stationGroup.add(stationHitMesh);
     const stationPulseRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.14, 0.21, 32),
+      new THREE.RingGeometry(0.15, 0.24, 32),
       new THREE.MeshBasicMaterial({
-        color: '#38bdf8',
+        color: '#34d399',
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.9,
         side: THREE.DoubleSide,
         depthWrite: false,
       })
@@ -460,6 +482,9 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
     };
 
     let lastDiveReq = propsRef.current.diveRequest;
+    let lastExternalFocusKey = propsRef.current.externalFocusKey ?? '';
+    let focusGlobeActive = false;
+    const focusGlobeCamPos = new THREE.Vector3();
     let diveActive = false;
     let diveStartPerf = 0;
 
@@ -527,12 +552,14 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
       const stationPos = geodeticToThree(curStation.latDeg, curStation.lonDeg, 0.03);
       const stationNormal = stationPos.clone().normalize();
       stationGroup.position.copy(stationPos);
-      _quat.setFromUnitVectors(new THREE.Vector3(0, 0, 1), stationNormal);
-      stationPulseRing.quaternion.copy(_quat);
+      _quat.setFromUnitVectors(new THREE.Vector3(0, 1, 0), stationNormal);
+      stationGroup.quaternion.copy(_quat);
+      stationPulseRing.rotation.x = -Math.PI / 2;
       const pulsePhase = (nowPerf / 1000) % 1.4;
       const pNorm = pulsePhase / 1.4;
-      stationPulseRing.scale.setScalar(1 + pNorm * 2.8);
-      (stationPulseRing.material as THREE.MeshBasicMaterial).opacity = (1 - pNorm) * 0.85;
+      stationPulseRing.scale.setScalar(1 + pNorm * 3.0);
+      (stationPulseRing.material as THREE.MeshBasicMaterial).opacity = (1 - pNorm) * 0.9;
+      stationHead.rotation.y = (nowPerf / 1000) * 2.1;
 
       // Update dynamic AOI Bounding Box around target site based on domainExtentKm
       const extKm = propsRef.current.domainExtentKm;
@@ -694,8 +721,20 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
         diveStartPerf = nowPerf;
       }
 
-      // Smooth Camera Mode Transitions (Dive -> Digital Twin | Chase-Cam | Global View)
+      // Check external target update (from Stage 05 / Global Search / Bookmarks) -> smoothly rotate globe to face pin
+      const curFocusKey = propsRef.current.externalFocusKey ?? '';
+      if (curFocusKey && curFocusKey !== lastExternalFocusKey) {
+        lastExternalFocusKey = curFocusKey;
+        const focusDir = geodeticToThree(curStation.latDeg, curStation.lonDeg, 0).normalize();
+        const camDist = Math.max(18, Math.min(34, camera.position.length() || 25.5));
+        focusGlobeCamPos.copy(focusDir).multiplyScalar(camDist);
+        focusGlobeCamPos.y += 2.6;
+        focusGlobeActive = true;
+      }
+
+      // Smooth Camera Mode Transitions (Dive -> Digital Twin | Focus Pin | Chase-Cam | Global View)
       if (diveActive) {
+        focusGlobeActive = false;
         const diveElapsed = (nowPerf - diveStartPerf) / 720;
         const diveTargetCam = stationPos.clone().normalize().multiplyScalar(GLOBE_RADIUS + 1.1);
         camera.position.lerp(diveTargetCam, 0.14);
@@ -704,6 +743,13 @@ export const EarthViewport: React.FC<EarthViewportProps> = ({
         if (diveElapsed >= 1.0) {
           diveActive = false;
           propsRef.current.onDiveToDigitalTwin();
+        }
+      } else if (focusGlobeActive && !isChase) {
+        camera.position.lerp(focusGlobeCamPos, 0.09);
+        controls.target.lerp(new THREE.Vector3(0, 0, 0), 0.12);
+        controls.minDistance = 11.1;
+        if (camera.position.distanceTo(focusGlobeCamPos) < 0.35) {
+          focusGlobeActive = false;
         }
       } else if (isChase && selState) {
         wasChaseLocked = true;

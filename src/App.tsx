@@ -6,10 +6,10 @@ import { TopNavBar } from './components/TopNavBar';
 import { orbitalAudio } from './lib/audio';
 import { fetchRealTerrainPatch, type RealTerrainPatch } from './lib/demSampler';
 import { formatLatLon, latLonToUtm } from './lib/geodesy';
-import type { GroundStation } from './lib/orbital';
+import { fetchOsmFeaturesForTarget, type OsmFeatureCollection } from './lib/osmOverpass';
 import {
-  type ActiveLocation,
-  DEFAULT_ACTIVE_LOCATION,
+  type ActiveTarget,
+  DEFAULT_ACTIVE_TARGET,
   type ThemeMode,
   type WorkspaceId,
 } from './types/workspace';
@@ -26,16 +26,20 @@ export const App: React.FC = () => {
   const [storyMode, setStoryMode] = useState<boolean>(true);
   const [docsOpen, setDocsOpen] = useState<boolean>(false);
 
-  const [activeLocation, setActiveLocation] = useState<ActiveLocation>(
-    DEFAULT_ACTIVE_LOCATION
+  const [activeLocation, setActiveLocation] = useState<ActiveTarget>(
+    DEFAULT_ACTIVE_TARGET
   );
-  const [domainExtentKm, setDomainExtentKm] = useState<number>(16);
+  const [autoSyncFromGlobe, setAutoSyncFromGlobe] = useState<boolean>(true);
+  const [autoApplyStage5, setAutoApplyStage5] = useState<boolean>(false);
   const [realPatch, setRealPatch] = useState<RealTerrainPatch | null>(null);
+  const [osmData, setOsmData] = useState<OsmFeatureCollection | null>(null);
   const [patchLoading, setPatchLoading] = useState<boolean>(false);
 
   const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
   const [soundVolume, setSoundVolume] = useState<number>(0.65);
   const [hudHidden, setHudHidden] = useState<boolean>(false);
+
+  const domainExtentKm = activeLocation.extentKm;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -43,7 +47,7 @@ export const App: React.FC = () => {
     else root.classList.remove('theme-night');
   }, [theme]);
 
-  // Fetch real-world AWS Terrarium DEM + Esri World Imagery patch for ANY selected AOI & extentKm
+  // Fetch real-world AWS Terrarium DEM + Esri World Imagery + OpenStreetMap Overpass footprints for ANY (lat, lon, extentKm)
   useEffect(() => {
     let cancelled = false;
     setPatchLoading(true);
@@ -64,49 +68,43 @@ export const App: React.FC = () => {
         }
       });
 
+    fetchOsmFeaturesForTarget(
+      activeLocation.lat,
+      activeLocation.lon,
+      domainExtentKm
+    )
+      .then((osm) => {
+        if (!cancelled) {
+          setOsmData(osm);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setOsmData(null);
+        }
+      });
+
     return () => {
       cancelled = true;
     };
   }, [activeLocation.lat, activeLocation.lon, domainExtentKm]);
-
-  const groundStation = useMemo<GroundStation>(
-    () => ({
-      name: activeLocation.arabicName || activeLocation.name,
-      latDeg: activeLocation.lat,
-      lonDeg: activeLocation.lon,
-      altKm: activeLocation.altKm ?? 0.08,
-    }),
-    [activeLocation]
-  );
 
   const handleSwitchWorkspace = useCallback((id: WorkspaceId) => {
     orbitalAudio.playStageTransition();
     setActiveWorkspace(id);
   }, []);
 
-  const handleSelectLocation = useCallback((loc: ActiveLocation) => {
+  const handleSelectLocation = useCallback((loc: ActiveTarget) => {
     setActiveLocation(loc);
   }, []);
 
-  const handleMoveGroundStation = useCallback(
-    (latDeg: number, lonDeg: number) => {
-      orbitalAudio.playClick(783.99);
-      setActiveLocation({
-        name: 'CUSTOM GROUND SITE',
-        lat: latDeg,
-        lon: lonDeg,
-        altKm: 0.05,
-        zoom: 14,
-        pitch: 50,
-        bearing: 0,
-      });
-    },
-    []
-  );
+  const handleChangeExtentKm = useCallback((km: number) => {
+    setActiveLocation((prev) => ({ ...prev, extentKm: km }));
+  }, []);
 
   const handleResetGroundStation = useCallback(() => {
     orbitalAudio.playClick(880);
-    setActiveLocation(DEFAULT_ACTIVE_LOCATION);
+    setActiveLocation(DEFAULT_ACTIVE_TARGET);
   }, []);
 
   const handleToggleSound = useCallback(() => {
@@ -167,7 +165,7 @@ export const App: React.FC = () => {
           activeLocation={activeLocation}
           onSelectLocation={handleSelectLocation}
           domainExtentKm={domainExtentKm}
-          onChangeExtentKm={setDomainExtentKm}
+          onChangeExtentKm={handleChangeExtentKm}
           theme={theme}
         />
       )}
@@ -183,9 +181,13 @@ export const App: React.FC = () => {
 
       {activeWorkspace === 'ORBITAL_COMMAND' && (
         <OrbitalCommandWorkspace
-          groundStation={groundStation}
-          domainExtentKm={domainExtentKm}
-          onMoveGroundStation={handleMoveGroundStation}
+          activeLocation={activeLocation}
+          autoSyncAllStages={autoSyncFromGlobe}
+          onToggleAutoSyncAllStages={() => {
+            orbitalAudio.playClick(987.77);
+            setAutoSyncFromGlobe((v) => !v);
+          }}
+          onSelectTarget={handleSelectLocation}
           onResetGroundStation={handleResetGroundStation}
           onEnterDigitalTwin={() => handleSwitchWorkspace('DIGITAL_TWIN')}
           hudHidden={hudHidden}
@@ -209,6 +211,7 @@ export const App: React.FC = () => {
           activeLocation={activeLocation}
           domainExtentKm={domainExtentKm}
           realPatch={realPatch}
+          osmData={osmData}
           patchLoading={patchLoading}
           hudHidden={hudHidden}
           theme={theme}
@@ -220,6 +223,7 @@ export const App: React.FC = () => {
           activeLocation={activeLocation}
           domainExtentKm={domainExtentKm}
           realPatch={realPatch}
+          osmData={osmData}
           patchLoading={patchLoading}
           hudHidden={hudHidden}
           theme={theme}
@@ -230,6 +234,11 @@ export const App: React.FC = () => {
         <GlobalEOLabWorkspace
           activeLocation={activeLocation}
           onSelectLocation={handleSelectLocation}
+          autoApplyOnClick={autoApplyStage5}
+          onToggleAutoApplyOnClick={() => {
+            orbitalAudio.playClick(987.77);
+            setAutoApplyStage5((v) => !v);
+          }}
           hudHidden={hudHidden}
           theme={theme}
         />

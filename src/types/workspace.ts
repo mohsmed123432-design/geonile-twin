@@ -1,3 +1,5 @@
+import { latLonToUtm } from '../lib/geodesy';
+
 export type ThemeMode = 'day' | 'night';
 
 export type WorkspaceId =
@@ -7,27 +9,87 @@ export type WorkspaceId =
   | 'DIGITAL_TWIN'
   | 'GLOBAL_EO_LAB';
 
-export interface ActiveLocation {
+export type TargetUpdateSource = WorkspaceId | 'SEARCH' | 'BOOKMARK' | 'DEFAULT';
+
+export interface ActiveTarget {
   name: string;
   arabicName?: string;
+  labelAr: string;
+  labelEn: string;
   lat: number;
   lon: number;
+  utmZone: number;
+  utmHemisphere: 'N' | 'S';
+  easting: number;
+  northing: number;
+  elevationM: number | null;
+  extentKm: number;
+  updatedFromStage: TargetUpdateSource;
   zoom: number;
   pitch: number;
   bearing: number;
   altKm: number;
 }
 
-export const DEFAULT_ACTIVE_LOCATION: ActiveLocation = {
+/** Alias kept for backward compatibility across modules */
+export type ActiveLocation = ActiveTarget;
+
+export function createActiveTarget(input: {
+  lat: number;
+  lon: number;
+  name: string;
+  arabicName?: string;
+  extentKm?: number;
+  elevationM?: number | null;
+  updatedFromStage?: TargetUpdateSource;
+  zoom?: number;
+  pitch?: number;
+  bearing?: number;
+  altKm?: number;
+}): ActiveTarget {
+  const utm = latLonToUtm(input.lat, input.lon);
+  const labelEn = input.name;
+  const labelAr = input.arabicName || input.name;
+  return {
+    name: input.name,
+    arabicName: input.arabicName,
+    labelAr,
+    labelEn,
+    lat: input.lat,
+    lon: input.lon,
+    utmZone: utm.zone,
+    utmHemisphere: utm.hemisphere,
+    easting: Math.round(utm.easting),
+    northing: Math.round(utm.northing),
+    elevationM: input.elevationM ?? null,
+    extentKm: input.extentKm ?? 2,
+    updatedFromStage: input.updatedFromStage ?? 'DEFAULT',
+    zoom: input.zoom ?? 16,
+    pitch: input.pitch ?? 52,
+    bearing: input.bearing ?? 0,
+    altKm:
+      input.altKm ??
+      (input.elevationM !== undefined && input.elevationM !== null
+        ? Math.max(0.01, input.elevationM / 1000)
+        : 0.08),
+  };
+}
+
+export const DEFAULT_ACTIVE_LOCATION: ActiveTarget = createActiveTarget({
   name: 'BWCP Obour Campus',
   arabicName: 'كلية بنها-ووهان للدراسات العليا (فرع العبور)',
   lat: 30.243596,
   lon: 31.457825,
+  extentKm: 2,
+  elevationM: 76,
+  updatedFromStage: 'DEFAULT',
   zoom: 18,
   pitch: 55,
   bearing: -15,
   altKm: 0.08,
-};
+});
+
+export const DEFAULT_ACTIVE_TARGET = DEFAULT_ACTIVE_LOCATION;
 
 export interface WorkspaceTab {
   id: WorkspaceId;

@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { orbitalAudio } from '../lib/audio';
 import type { RealTerrainPatch } from '../lib/demSampler';
+import { formatLatLon, latLonToUtm } from '../lib/geodesy';
 import {
   ASPRS_CLASSES,
   type AsprsClassId,
@@ -17,12 +18,14 @@ import {
   LIDAR_TOTAL_POINTS,
   LIDAR_WORLD_SPAN,
 } from '../lib/lidarGenerator';
+import type { OsmFeatureCollection } from '../lib/osmOverpass';
 import type { ActiveLocation, ThemeMode } from '../types/workspace';
 
 export interface LidarLabWorkspaceProps {
   activeLocation: ActiveLocation;
   domainExtentKm: number;
   realPatch: RealTerrainPatch | null;
+  osmData: OsmFeatureCollection | null;
   patchLoading: boolean;
   hudHidden: boolean;
   theme: ThemeMode;
@@ -157,18 +160,20 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
   activeLocation,
   domainExtentKm,
   realPatch,
+  osmData,
   patchLoading,
   hudHidden,
   theme,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cloudData = useMemo(
-    () => generateLidarPointCloud(domainExtentKm, realPatch),
-    [domainExtentKm, realPatch]
+    () => generateLidarPointCloud(domainExtentKm, realPatch, osmData),
+    [domainExtentKm, realPatch, osmData]
   );
   const cloudDataRef = useRef(cloudData);
   cloudDataRef.current = cloudData;
   const pointsMeshRef = useRef<THREE.Points | null>(null);
+  const targetBeaconRef = useRef<THREE.Group | null>(null);
   const isDay = theme === 'day';
 
   const [colorMode, setColorMode] = useState<ColorMode>('ELEVATION');
@@ -335,6 +340,30 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
     sliceBox.position.y = 22;
     scene.add(sliceBox);
 
+    // Exact Active Target Center Beacon at world (0, centerWorldY, 0) === (activeLocation.lat, activeLocation.lon)
+    const centerBeacon = new THREE.Group();
+    const bRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.4, 2.0, 32),
+      new THREE.MeshBasicMaterial({ color: '#10b981', side: THREE.DoubleSide })
+    );
+    bRing.rotation.x = -Math.PI / 2;
+    centerBeacon.add(bRing);
+    const bStem = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.14, 0.14, 16, 8),
+      new THREE.MeshBasicMaterial({ color: '#10b981' })
+    );
+    bStem.position.y = 8;
+    centerBeacon.add(bStem);
+    const bCrown = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.95, 0),
+      new THREE.MeshBasicMaterial({ color: '#38bdf8' })
+    );
+    bCrown.position.y = 17.2;
+    centerBeacon.add(bCrown);
+    centerBeacon.position.set(0, cloudDataRef.current.centerWorldY, 0);
+    scene.add(centerBeacon);
+    targetBeaconRef.current = centerBeacon;
+
     // Live UAV Airborne Scanner Drone + 532nm Green Laser Fan
     const uavGroup = new THREE.Group();
     const uavBody = new THREE.Mesh(
@@ -389,6 +418,9 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       nightGrid.visible = !dayMode;
 
       cloudDataRef.current.geometry.setDrawRange(0, st.pointBudget);
+      centerBeacon.position.y = cloudDataRef.current.centerWorldY;
+      bCrown.rotation.y = t * 1.9;
+      bRing.scale.setScalar(1 + Math.sin(t * 2.8) * 0.14);
 
       lidarMat.uniforms.uPointSize.value = st.pointSize;
       lidarMat.uniforms.uColorMode.value =
@@ -449,6 +481,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       sliceBoxEdges.dispose();
       fanGeo.dispose();
       pointsMeshRef.current = null;
+      targetBeaconRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {
         container.removeChild(renderer.domElement);
@@ -465,6 +498,11 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       cloudData.geometry.dispose();
     };
   }, [cloudData]);
+
+  const centerCoordsLabel = useMemo(() => {
+    const utm = latLonToUtm(activeLocation.lat, activeLocation.lon);
+    return `${formatLatLon(activeLocation.lat, activeLocation.lon)} • UTM ${utm.formatted}`;
+  }, [activeLocation.lat, activeLocation.lon]);
 
   const activeClassCount = Object.values(classVisibility).filter(Boolean).length;
   const areaM2 = domainExtentKm * 1000 * (domainExtentKm * 1000);
@@ -501,7 +539,12 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
                 {LIDAR_TOTAL_POINTS.toLocaleString()}
               </span>
               <span className="opacity-35">|</span>
-              <span>AOI: {domainExtentKm}×{domainExtentKm} km • {densityPtsM2} idx</span>
+              <span>
+                AOI: {domainExtentKm}×{domainExtentKm} km • {centerCoordsLabel}
+                {cloudData.osmBuildingsCount > 0
+                  ? ` • ${cloudData.osmBuildingsCount} OSM Buildings`
+                  : ` • ${densityPtsM2} idx`}
+              </span>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">

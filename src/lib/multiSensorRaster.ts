@@ -282,6 +282,7 @@ export function buildMultiSensorDataCube(
 
   const mkTex = (data: Uint8Array) => {
     const tex = new THREE.DataTexture(data, S, S, THREE.RGBAFormat);
+    tex.flipY = true;
     tex.magFilter = THREE.LinearFilter;
     tex.minFilter = THREE.LinearFilter;
     tex.needsUpdate = true;

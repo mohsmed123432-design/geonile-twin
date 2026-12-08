@@ -17,7 +17,7 @@ export interface GlobalSearchBarProps {
   theme: ThemeMode;
 }
 
-const EXTENT_PRESETS = [1, 2, 5, 16, 20, 50, 100];
+const EXTENT_PRESETS = [0.5, 1, 2, 5, 16, 20, 50, 100];
 
 export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({
   activeLocation,
@@ -371,15 +371,15 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = ({
             </div>
             <input
               type="range"
-              min={1}
+              min={0.5}
               max={200}
-              step={1}
+              step={0.5}
               value={domainExtentKm}
               onChange={(e) => onChangeExtentKm(Number(e.target.value))}
               className="mt-2.5 h-1.5 w-full cursor-pointer accent-blue-600"
             />
             <div className="font-mono-tabular mt-1 flex justify-between text-[10px] opacity-65">
-              <span>1 km (Campus)</span>
+              <span>0.5 km (UAV)</span>
               <span>Area: {(domainExtentKm * domainExtentKm).toLocaleString()} km²</span>
               <span>200 km</span>
             </div>

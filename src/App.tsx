@@ -4,9 +4,13 @@ import { GlobalSearchBar } from './components/GlobalSearchBar';
 import { PresentationStoryBar } from './components/PresentationStoryBar';
 import { TopNavBar } from './components/TopNavBar';
 import { orbitalAudio } from './lib/audio';
-import { fetchRealTerrainPatch, type RealTerrainPatch } from './lib/demSampler';
+import { fetchRealTileGrid, type RealTerrainPatch } from './lib/demSampler';
 import { formatLatLon, latLonToUtm } from './lib/geodesy';
 import { fetchOsmFeaturesForTarget, type OsmFeatureCollection } from './lib/osmOverpass';
+import {
+  fetchSentinel2Multispectral,
+  type Sentinel2CubePatch,
+} from './lib/sentinel2Stac';
 import {
   type ActiveTarget,
   DEFAULT_ACTIVE_TARGET,
@@ -30,16 +34,38 @@ export const App: React.FC = () => {
     DEFAULT_ACTIVE_TARGET
   );
   const [autoSyncFromGlobe, setAutoSyncFromGlobe] = useState<boolean>(true);
-  const [autoApplyStage5, setAutoApplyStage5] = useState<boolean>(false);
+  const [autoApplyStage5, setAutoApplyStage5] = useState<boolean>(true);
   const [realPatch, setRealPatch] = useState<RealTerrainPatch | null>(null);
+  const [s2Patch, setS2Patch] = useState<Sentinel2CubePatch | null>(null);
   const [osmData, setOsmData] = useState<OsmFeatureCollection | null>(null);
   const [patchLoading, setPatchLoading] = useState<boolean>(false);
+  const [s2Loading, setS2Loading] = useState<boolean>(false);
 
   const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
   const [soundVolume, setSoundVolume] = useState<number>(0.65);
   const [hudHidden, setHudHidden] = useState<boolean>(false);
 
   const domainExtentKm = activeLocation.extentKm;
+
+  const matchedPatch = useMemo(() => {
+    if (!realPatch) return null;
+    const expectedKey = `${activeLocation.lat.toFixed(5)}_${activeLocation.lon.toFixed(5)}_${domainExtentKm.toFixed(2)}`;
+    return realPatch.key === expectedKey ? realPatch : null;
+  }, [realPatch, activeLocation.lat, activeLocation.lon, domainExtentKm]);
+
+  const matchedS2Patch = useMemo(() => {
+    if (!s2Patch) return null;
+    const expectedKey = `${activeLocation.lat.toFixed(4)}_${activeLocation.lon.toFixed(4)}_${domainExtentKm.toFixed(2)}`;
+    return s2Patch.key === expectedKey ? s2Patch : null;
+  }, [s2Patch, activeLocation.lat, activeLocation.lon, domainExtentKm]);
+
+  const matchedOsm = useMemo(() => {
+    if (!osmData) return null;
+    return Math.abs(osmData.originLat - activeLocation.lat) < 0.0002 &&
+      Math.abs(osmData.originLon - activeLocation.lon) < 0.0002
+      ? osmData
+      : null;
+  }, [osmData, activeLocation.lat, activeLocation.lon]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -51,7 +77,7 @@ export const App: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     setPatchLoading(true);
-    fetchRealTerrainPatch(
+    fetchRealTileGrid(
       activeLocation.lat,
       activeLocation.lon,
       domainExtentKm
@@ -84,6 +110,25 @@ export const App: React.FC = () => {
         }
       });
 
+    setS2Loading(true);
+    fetchSentinel2Multispectral(
+      activeLocation.lat,
+      activeLocation.lon,
+      domainExtentKm
+    )
+      .then((s2) => {
+        if (!cancelled) {
+          setS2Patch(s2);
+          setS2Loading(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setS2Patch(null);
+          setS2Loading(false);
+        }
+      });
+
     return () => {
       cancelled = true;
     };
@@ -95,16 +140,26 @@ export const App: React.FC = () => {
   }, []);
 
   const handleSelectLocation = useCallback((loc: ActiveTarget) => {
-    setActiveLocation(loc);
+    setActiveLocation((prev) => ({
+      ...loc,
+      revisionId: loc.revisionId <= prev.revisionId ? prev.revisionId + 1 : loc.revisionId,
+    }));
   }, []);
 
   const handleChangeExtentKm = useCallback((km: number) => {
-    setActiveLocation((prev) => ({ ...prev, extentKm: km }));
+    setActiveLocation((prev) => ({
+      ...prev,
+      extentKm: km,
+      revisionId: prev.revisionId + 1,
+    }));
   }, []);
 
   const handleResetGroundStation = useCallback(() => {
     orbitalAudio.playClick(880);
-    setActiveLocation(DEFAULT_ACTIVE_TARGET);
+    setActiveLocation((prev) => ({
+      ...DEFAULT_ACTIVE_TARGET,
+      revisionId: prev.revisionId + 1,
+    }));
   }, []);
 
   const handleToggleSound = useCallback(() => {
@@ -199,8 +254,11 @@ export const App: React.FC = () => {
         <MultiSensorRSWorkspace
           activeLocation={activeLocation}
           domainExtentKm={domainExtentKm}
-          realPatch={realPatch}
-          patchLoading={patchLoading}
+          realPatch={matchedPatch}
+          s2Patch={matchedS2Patch}
+          osmData={matchedOsm}
+          patchLoading={patchLoading || !matchedPatch}
+          s2Loading={s2Loading}
           hudHidden={hudHidden}
           theme={theme}
         />
@@ -210,9 +268,9 @@ export const App: React.FC = () => {
         <LidarLabWorkspace
           activeLocation={activeLocation}
           domainExtentKm={domainExtentKm}
-          realPatch={realPatch}
-          osmData={osmData}
-          patchLoading={patchLoading}
+          realPatch={matchedPatch}
+          osmData={matchedOsm}
+          patchLoading={patchLoading || !matchedPatch}
           hudHidden={hudHidden}
           theme={theme}
         />
@@ -222,9 +280,9 @@ export const App: React.FC = () => {
         <DigitalTwinWorkspace
           activeLocation={activeLocation}
           domainExtentKm={domainExtentKm}
-          realPatch={realPatch}
-          osmData={osmData}
-          patchLoading={patchLoading}
+          realPatch={matchedPatch}
+          osmData={matchedOsm}
+          patchLoading={patchLoading || !matchedPatch}
           hudHidden={hudHidden}
           theme={theme}
         />

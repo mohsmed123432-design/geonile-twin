@@ -6,6 +6,8 @@ export interface RealTerrainPatch {
   lon: number;
   extentKm: number;
   gridSize: number;
+  demZoom: number;
+  rgbZoom: number;
   elevationsM: Float32Array;
   opticalRgb: Uint8Array; // RGB 3 bytes per pixel (gridSize * gridSize * 3)
   minElevM: number;
@@ -37,15 +39,15 @@ function loadCorsImage(url: string): Promise<HTMLImageElement | null> {
   });
 }
 
-function chooseZoomLevels(lat: number, extentKm: number): { demZoom: number; rgbZoom: number } {
-  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
-  const metersPerTileAtZ0 = 40075016.686 * cosLat;
-  const targetMeters = extentKm * 1000;
-  // Aim for crisp multi-tile coverage (~2-3 tiles across AOI), higher zoom for optical imagery at 1-2 km
-  const zFloat = Math.log2((metersPerTileAtZ0 * 2.1) / Math.max(400, targetMeters));
-  const demZoom = Math.max(7, Math.min(15, Math.round(zFloat)));
-  const rgbZoom = Math.max(7, Math.min(17, Math.round(zFloat) + (extentKm <= 5 ? 1 : 0)));
-  return { demZoom, rgbZoom };
+function chooseZoomLevels(_lat: number, extentKm: number): { demZoom: number; rgbZoom: number } {
+  // Exact zoom tiers for crisp campus (z=18), urban (z=16-17), city (z=14), regional (z=10-12)
+  // Terrarium elevation tiles cap at z=15 globally.
+  if (extentKm <= 0.7) return { rgbZoom: 18, demZoom: 15 };
+  if (extentKm <= 1.3) return { rgbZoom: 17, demZoom: 15 };
+  if (extentKm <= 3.0) return { rgbZoom: 16, demZoom: 15 };
+  if (extentKm <= 8.5) return { rgbZoom: 14, demZoom: 14 };
+  if (extentKm <= 28.0) return { rgbZoom: 12, demZoom: 12 };
+  return { rgbZoom: 10, demZoom: 10 };
 }
 
 function makeSampler(
@@ -147,14 +149,15 @@ async function fetchMosaicCanvas(
 
 /**
  * Fetches real AWS Terrarium DEM tiles + Esri World Imagery tiles covering extentKm x extentKm
- * centered strictly at (lat, lon). Cached per location & extent.
+ * centered strictly at (lat, lon). Includes automatic zoom fallback for remote oceans/deserts.
+ * Cached per location & extent.
  */
-export async function fetchRealTerrainPatch(
+export async function fetchRealTileGrid(
   lat: number,
   lon: number,
   extentKm: number
 ): Promise<RealTerrainPatch> {
-  const key = `${lat.toFixed(5)}_${lon.toFixed(5)}_${extentKm.toFixed(1)}`;
+  const key = `${lat.toFixed(5)}_${lon.toFixed(5)}_${extentKm.toFixed(2)}`;
   const cached = patchCache.get(key);
   if (cached) return cached;
 
@@ -163,34 +166,57 @@ export async function fetchRealTerrainPatch(
 
   const task = (async (): Promise<RealTerrainPatch> => {
     const gridSize = 512;
-    const { demZoom, rgbZoom } = chooseZoomLevels(lat, extentKm);
+    const { demZoom: targetDemZ, rgbZoom: targetRgbZ } = chooseZoomLevels(lat, extentKm);
+    let actualDemZ = targetDemZ;
+    let actualRgbZ = targetRgbZ;
 
-    const [demMosaic, rgbMosaic] = await Promise.all([
+    const fetchDem = (z: number) =>
       fetchMosaicCanvas(
         lat,
         lon,
         extentKm,
-        demZoom,
-        (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`
-      ),
+        z,
+        (zm, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${zm}/${x}/${y}.png`
+      );
+    const fetchRgb = (z: number) =>
       fetchMosaicCanvas(
         lat,
         lon,
         extentKm,
-        rgbZoom,
-        (z, x, y) =>
-          `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`
-      ),
+        z,
+        (zm, x, y) =>
+          `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${zm}/${y}/${x}`
+      );
+
+    let [demMosaic, rgbMosaic] = await Promise.all([
+      fetchDem(actualDemZ),
+      fetchRgb(actualRgbZ),
     ]);
+
+    // Progressive fallback if Esri high-zoom tile (z17/18) returns 404 in remote rural regions
+    if (rgbMosaic.count === 0 && actualRgbZ > 15) {
+      actualRgbZ = 15;
+      rgbMosaic = await fetchRgb(15);
+    }
+    if (rgbMosaic.count === 0 && actualRgbZ > 12) {
+      actualRgbZ = 12;
+      rgbMosaic = await fetchRgb(12);
+    }
+    if (demMosaic.count === 0 && actualDemZ > 11) {
+      actualDemZ = 11;
+      demMosaic = await fetchDem(11);
+    }
 
     const demSuccessCount = demMosaic.count;
     const rgbSuccessCount = rgbMosaic.count;
 
     // Resample AOI rectangle strictly centered at (lat, lon) into 512x512 buffers
+    // Note: keep imageSmoothingEnabled=false on DEM so Terrarium R*256+G+B/256 bits are NOT color-blended!
     const cropDem = document.createElement('canvas');
     cropDem.width = gridSize;
     cropDem.height = gridSize;
     const cropDemCtx = cropDem.getContext('2d')!;
+    cropDemCtx.imageSmoothingEnabled = false;
     cropDemCtx.drawImage(
       demMosaic.canvas,
       demMosaic.sx,
@@ -243,6 +269,35 @@ export async function fetchRealTerrainPatch(
       opticalRgb[i * 3 + 2] = rgbData[i * 4 + 2];
     }
 
+    // Gentle 3x3 box pass for campus micro-scales (<= 2km) where Terrarium pixels span multiple samples
+    if (demSuccessCount > 0 && extentKm <= 2.5) {
+      const smoothed = new Float32Array(gridSize * gridSize);
+      for (let py = 0; py < gridSize; py++) {
+        for (let px = 0; px < gridSize; px++) {
+          let sum = 0;
+          let cnt = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            const yy = py + dy;
+            if (yy < 0 || yy >= gridSize) continue;
+            for (let dx = -2; dx <= 2; dx++) {
+              const xx = px + dx;
+              if (xx < 0 || xx >= gridSize) continue;
+              sum += elevationsM[yy * gridSize + xx];
+              cnt++;
+            }
+          }
+          smoothed[py * gridSize + px] = sum / cnt;
+        }
+      }
+      elevationsM.set(smoothed);
+      minElevM = Infinity;
+      maxElevM = -Infinity;
+      for (let i = 0; i < gridSize * gridSize; i++) {
+        if (elevationsM[i] < minElevM) minElevM = elevationsM[i];
+        if (elevationsM[i] > maxElevM) maxElevM = elevationsM[i];
+      }
+    }
+
     if (!Number.isFinite(minElevM)) minElevM = 0;
     if (!Number.isFinite(maxElevM)) maxElevM = 60;
 
@@ -258,16 +313,20 @@ export async function fetchRealTerrainPatch(
       lon,
       extentKm,
       gridSize,
+      demZoom: actualDemZ,
+      rgbZoom: actualRgbZ,
       elevationsM,
       opticalRgb,
       minElevM,
       maxElevM,
-      isLiveData: demSuccessCount > 0 && rgbSuccessCount > 0,
+      isLiveData: demSuccessCount > 0 || rgbSuccessCount > 0,
       sampleElevNorm,
       sampleRgbNorm,
     };
 
-    patchCache.set(key, patch);
+    if (patch.isLiveData) {
+      patchCache.set(key, patch);
+    }
     inflightCache.delete(key);
     return patch;
   })();
@@ -275,3 +334,5 @@ export async function fetchRealTerrainPatch(
   inflightCache.set(key, task);
   return task;
 }
+
+export const fetchRealTerrainPatch = fetchRealTileGrid;

@@ -18,13 +18,18 @@ import {
   REFERENCE_CURVES,
   SPECTRAL_WAVELENGTHS,
 } from '../lib/multiSensorRaster';
+import type { OsmFeatureCollection } from '../lib/osmOverpass';
+import type { Sentinel2CubePatch } from '../lib/sentinel2Stac';
 import type { ActiveLocation, ThemeMode } from '../types/workspace';
 
 export interface MultiSensorRSWorkspaceProps {
   activeLocation: ActiveLocation;
   domainExtentKm: number;
   realPatch: RealTerrainPatch | null;
+  s2Patch?: Sentinel2CubePatch | null;
+  osmData?: OsmFeatureCollection | null;
   patchLoading: boolean;
+  s2Loading?: boolean;
   hudHidden: boolean;
   theme: ThemeMode;
 }
@@ -65,6 +70,7 @@ const RS_FRAG = /* glsl */ `
   uniform sampler2D uBands1;
   uniform sampler2D uBands2;
   uniform sampler2D uRadarAi;
+  uniform sampler2D uIndices;
 
   uniform int uLeftMode;
   uniform int uRightMode;
@@ -76,15 +82,44 @@ const RS_FRAG = /* glsl */ `
 
   varying vec2 vUv;
 
+  float hash2(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  }
+
+  // Standard Scientific NDVI Palette (zero false green/yellow tint on concrete/shadows)
   vec3 ndviRamp(float v) {
-    float t = clamp((v + 0.35) / 1.15, 0.0, 1.0);
-    vec3 water = vec3(0.06, 0.24, 0.65);
-    vec3 barren = vec3(0.68, 0.56, 0.38);
-    vec3 sparse = vec3(0.92, 0.86, 0.28);
-    vec3 dense = vec3(0.06, 0.62, 0.22);
-    if (t < 0.26) return mix(water, barren, t / 0.26);
-    if (t < 0.55) return mix(barren, sparse, (t - 0.26) / 0.29);
-    return mix(sparse, dense, (t - 0.55) / 0.45);
+    if (v < -0.05) {
+      return vec3(0.031, 0.188, 0.420); // Deep Navy Blue #08306b (True Water)
+    }
+    if (v < 0.14) {
+      float t = (v + 0.05) / 0.19;
+      vec3 gDark = vec3(0.451, 0.451, 0.451); // #737373 Neutral Concrete Grey
+      vec3 gTan  = vec3(0.722, 0.659, 0.541); // #b8a88a Earthy Tan
+      vec3 gSand = vec3(0.851, 0.784, 0.663); // #d9c8a9 Sand/Dry
+      return t < 0.5 ? mix(gDark, gTan, t * 2.0) : mix(gTan, gSand, (t - 0.5) * 2.0);
+    }
+    if (v < 0.30) {
+      float t = (v - 0.14) / 0.16;
+      return mix(vec3(0.851, 0.937, 0.545), vec3(0.651, 0.851, 0.416), t); // #d9ef8b -> #a6d96a
+    }
+    float t = clamp((v - 0.30) / 0.50, 0.0, 1.0);
+    vec3 v0 = vec3(0.400, 0.741, 0.388); // #66bd63
+    vec3 v1 = vec3(0.102, 0.596, 0.314); // #1a9850
+    vec3 v2 = vec3(0.000, 0.408, 0.216); // #006837
+    return t < 0.5 ? mix(v0, v1, t * 2.0) : mix(v1, v2, (t - 0.5) * 2.0);
+  }
+
+  // Standard Scientific NDWI/MNDWI Palette (Dry charcoal/grey-brown <= 0, crisp cyan-blue > +0.05)
+  vec3 ndwiRamp(float w) {
+    if (w <= 0.0) {
+      float t = clamp((w + 0.45) / 0.45, 0.0, 1.0);
+      return mix(vec3(0.169, 0.169, 0.169), vec3(0.361, 0.325, 0.275), t); // #2b2b2b -> #5c5346
+    }
+    if (w <= 0.05) {
+      return mix(vec3(0.361, 0.325, 0.275), vec3(0.278, 0.333, 0.412), w / 0.05);
+    }
+    float t = clamp((w - 0.05) / 0.50, 0.0, 1.0);
+    return mix(vec3(0.220, 0.741, 0.973), vec3(0.008, 0.518, 0.780), t); // #38bdf8 -> #0284c7
   }
 
   vec3 thermalRamp(float t) {
@@ -109,53 +144,60 @@ const RS_FRAG = /* glsl */ `
   }
 
   vec3 lulcColor(float normCls) {
-    int c = int(floor(normCls * 5.0 + 0.5));
-    if (c == 0) return vec3(0.01, 0.52, 0.78);
-    if (c == 1) return vec3(0.10, 0.64, 0.29);
-    if (c == 2) return vec3(0.92, 0.35, 0.05);
-    if (c == 3) return vec3(0.86, 0.15, 0.15);
-    if (c == 4) return vec3(0.80, 0.54, 0.02);
-    return vec3(0.66, 0.64, 0.62);
+    int c = int(floor(normCls * 6.0 + 0.5));
+    if (c == 0) return vec3(0.01, 0.52, 0.78); // Open Water
+    if (c == 1) return vec3(0.10, 0.64, 0.29); // Healthy Vegetation
+    if (c == 2) return vec3(0.92, 0.35, 0.05); // Urban Fabric
+    if (c == 3) return vec3(0.28, 0.33, 0.41); // Shadowed Urban
+    if (c == 4) return vec3(0.80, 0.54, 0.02); // Roads
+    if (c == 5) return vec3(0.72, 0.66, 0.54); // Bare Soil
+    return vec3(0.08, 0.50, 0.24);             // Dense Crops
   }
 
   vec3 evaluateSensor(int mode, vec2 uv) {
     vec4 t1 = texture2D(uBands1, uv);
     vec4 t2 = texture2D(uBands2, uv);
     vec4 tr = texture2D(uRadarAi, uv);
+    vec4 ti = texture2D(uIndices, uv);
 
-    float blue = t1.r * 0.6;
-    float green = t1.g * 0.6;
-    float red = t1.b * 0.6;
-    float nir = t2.r * 0.6;
+    float blue = t1.r * 0.56;
+    float green = t1.g * 0.56;
+    float red = t1.b * 0.56;
+    float nir = t2.r * 0.56;
     float lstNorm = t2.a;
+    float ndvi = ti.r * 2.0 - 1.0;
+    float ndwi = ti.g * 2.0 - 1.0;
+    float coherence = ti.b;
 
     if (mode == 0) {
-      return pow(clamp(vec3(red, green, blue) * 2.2, 0.0, 1.0), vec3(0.85));
+      return pow(clamp(vec3(red, green, blue) * 2.35, 0.0, 1.0), vec3(0.85));
     }
     if (mode == 1) {
-      return pow(clamp(vec3(nir, red, green) * 2.0, 0.0, 1.0), vec3(0.88));
+      // Classic CIR (B08 -> R, B04 -> G, B03 -> B): Vegetation glows bright crimson red!
+      return pow(clamp(vec3(nir * 1.45, red * 2.0, green * 2.0), 0.0, 1.0), vec3(0.88));
     }
     if (mode == 2) {
-      float ndvi = (nir - red) / (nir + red + 0.0001);
       return ndviRamp(ndvi);
     }
     if (mode == 3) {
-      float ndwi = (green - nir) / (green + nir + 0.0001);
-      float w = clamp((ndwi + 0.5) / 1.1, 0.0, 1.0);
-      return mix(vec3(0.14, 0.16, 0.20), vec3(0.04, 0.78, 0.98), pow(w, 1.5));
+      return ndwiRamp(ndwi);
     }
     if (mode == 4) {
       return thermalRamp(lstNorm);
     }
     if (mode == 5) {
       float v = uSpeckleFilter == 1 ? tr.g : tr.r;
-      return vec3(pow(v, 0.92));
+      return vec3(pow(v, 0.95));
     }
+    // Mode 6: Physically realistic DInSAR phase + decorrelation mask over water/dense vegetation
     float amp = tr.g;
-    float cls = tr.a;
-    if (cls < 0.08) return vec3(0.05, 0.08, 0.14);
-    vec3 fringes = rainbowPhase(tr.b);
-    return mix(vec3(amp), fringes, 0.68);
+    if (coherence < 0.14) {
+      float noise = hash2(floor(uv * 256.0));
+      return mix(vec3(0.04, 0.06, 0.11), vec3(0.14, 0.18, 0.24), noise);
+    }
+    float phaseVal = mix(hash2(floor(uv * 256.0)), tr.b, smoothstep(0.15, 0.75, coherence));
+    vec3 fringes = rainbowPhase(phaseVal);
+    return mix(vec3(amp), fringes, 0.45 + 0.35 * coherence);
   }
 
   void main() {
@@ -188,18 +230,36 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
   activeLocation,
   domainExtentKm,
   realPatch,
+  s2Patch = null,
+  osmData = null,
   patchLoading,
+  s2Loading = false,
   hudHidden,
   theme,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dataCube = useMemo(
-    () => buildMultiSensorDataCube(domainExtentKm, realPatch),
-    [domainExtentKm, realPatch]
+    () => buildMultiSensorDataCube(domainExtentKm, realPatch, s2Patch, osmData),
+    [
+      activeLocation.lat,
+      activeLocation.lon,
+      activeLocation.revisionId,
+      domainExtentKm,
+      realPatch,
+      s2Patch,
+      osmData,
+    ]
   );
   const dataCubeRef = useRef(dataCube);
   dataCubeRef.current = dataCube;
   const rsMatRef = useRef<THREE.ShaderMaterial | null>(null);
+  const uploadedTexturesRef = useRef<{
+    t1: THREE.DataTexture;
+    t2: THREE.DataTexture;
+    tr: THREE.DataTexture;
+    ti: THREE.DataTexture;
+    td: THREE.DataTexture;
+  } | null>(null);
   const isDay = theme === 'day';
 
   const [leftMode, setLeftMode] = useState<SensorModeId>('TRUE_COLOR');
@@ -269,6 +329,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
         uBands1: { value: dataCube.texBands1 },
         uBands2: { value: dataCube.texBands2 },
         uRadarAi: { value: dataCube.texRadarAi },
+        uIndices: { value: dataCube.texIndices },
         uDemTex: { value: dataCube.texDem },
         uReliefScale: { value: 0 },
         uLeftMode: { value: 0 },
@@ -403,6 +464,14 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
       planeGeo.dispose();
       rsMat.dispose();
       rsMatRef.current = null;
+      if (uploadedTexturesRef.current) {
+        uploadedTexturesRef.current.t1.dispose();
+        uploadedTexturesRef.current.t2.dispose();
+        uploadedTexturesRef.current.tr.dispose();
+        uploadedTexturesRef.current.ti.dispose();
+        uploadedTexturesRef.current.td.dispose();
+        uploadedTexturesRef.current = null;
+      }
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {
         container.removeChild(renderer.domElement);
@@ -410,23 +479,41 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
     };
   }, []);
 
-  // Swap shader textures & re-center target crosshair cleanly when location/extent updates
+  // Force GPU texture upload & uniform refresh without StrictMode premature disposal
   useEffect(() => {
     const mat = rsMatRef.current;
     stateRef.current.cursorUv.set(0.5, 0.5);
     if (mat) {
+      dataCube.texBands1.needsUpdate = true;
+      dataCube.texBands2.needsUpdate = true;
+      dataCube.texRadarAi.needsUpdate = true;
+      dataCube.texIndices.needsUpdate = true;
+      dataCube.texDem.needsUpdate = true;
+
       mat.uniforms.uBands1.value = dataCube.texBands1;
       mat.uniforms.uBands2.value = dataCube.texBands2;
       mat.uniforms.uRadarAi.value = dataCube.texRadarAi;
+      mat.uniforms.uIndices.value = dataCube.texIndices;
       mat.uniforms.uDemTex.value = dataCube.texDem;
+      mat.uniformsNeedUpdate = true;
+
+      const prev = uploadedTexturesRef.current;
+      if (prev && prev.t1 !== dataCube.texBands1) {
+        prev.t1.dispose();
+        prev.t2.dispose();
+        prev.tr.dispose();
+        prev.ti.dispose();
+        prev.td.dispose();
+      }
+      uploadedTexturesRef.current = {
+        t1: dataCube.texBands1,
+        t2: dataCube.texBands2,
+        tr: dataCube.texRadarAi,
+        ti: dataCube.texIndices,
+        td: dataCube.texDem,
+      };
     }
     setPixelSample(dataCube.samplePixel(0.5, 0.5));
-    return () => {
-      dataCube.texBands1.dispose();
-      dataCube.texBands2.dispose();
-      dataCube.texRadarAi.dispose();
-      dataCube.texDem.dispose();
-    };
   }, [dataCube]);
 
   const pixelGeo = useMemo(() => {
@@ -447,7 +534,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
   const buildCurvePath = (vals: number[]) =>
     vals
       .map((r, i) => {
-        const x = 28 + (i / 6) * 240;
+        const x = 28 + (i / Math.max(1, vals.length - 1)) * 240;
         const y = 108 - (Math.min(0.6, r) / 0.6) * 94;
         return `${x},${y}`;
       })
@@ -503,12 +590,19 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                 </div>
               )}
 
-              <span className="font-mono-tabular hidden text-[10px] font-semibold lg:inline">
+              <span
+                title={dataCube.s2SceneId ? `STAC Scene: ${dataCube.s2SceneId}` : undefined}
+                className="font-mono-tabular hidden text-[10px] font-semibold lg:inline"
+              >
                 {patchLoading
-                  ? 'SYNCING ESRI + AWS DEM...'
-                  : dataCube.isRealSatellite
-                    ? `LIVE ESRI + AWS DEM • ${domainExtentKm}×${domainExtentKm} km`
-                    : `PROCEDURAL FALLBACK • ${domainExtentKm}×${domainExtentKm} km`}
+                  ? `Syncing Imagery & DEM for [${activeLocation.lat.toFixed(4)}°, ${activeLocation.lon.toFixed(4)}°]...`
+                  : dataCube.isSentinel2L2A
+                    ? `LIVE SENTINEL-2 L2A (B02/B03/B04/B08/B11 • 10m NIR/SWIR • Date: ${dataCube.s2DateStr} • Cloud: ${dataCube.s2CloudPct}%)`
+                    : s2Loading
+                      ? `ESRI + DEM LIVE • Fetching Sentinel-2 L2A COGs...`
+                      : dataCube.isRealSatellite
+                        ? `SHADOW-MASKED ESRI + AWS DEM (${activeLocation.name}) • ${domainExtentKm}×${domainExtentKm} km`
+                        : `PROCEDURAL FALLBACK • ${domainExtentKm}×${domainExtentKm} km`}
               </span>
             </div>
 
@@ -696,7 +790,14 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                   <div className="font-mono-tabular text-[10px] opacity-65">
                     DETECTED LAND COVER
                   </div>
-                  <div className="text-sm font-bold">{pixelSample.lulcName}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-bold">{pixelSample.lulcName}</span>
+                    {pixelSample.isShadow && (
+                      <span className="font-mono-tabular rounded bg-slate-500/20 px-1.5 py-0.5 text-[9px] font-bold text-slate-600 dark:text-slate-300">
+                        CAST SHADOW MASKED
+                      </span>
+                    )}
+                  </div>
                   <div className="font-mono-tabular mt-0.5 text-[10px] opacity-80">
                     {pixelGeo.wgs84}
                   </div>
@@ -718,7 +819,10 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                     </div>
                   </div>
                   <div className="studio-subcard rounded-md p-2">
-                    <div className="text-[9px] opacity-65">NDWI</div>
+                    <div className="flex items-center justify-between text-[9px] opacity-65">
+                      <span>NDWI / MNDWI</span>
+                      <span>{pixelSample.ndwi > 0.05 ? 'WATER' : 'DRY'}</span>
+                    </div>
                     <div
                       className={`font-bold ${
                         pixelSample.ndwi > 0.05 ? 'text-blue-700 dark:text-sky-300' : ''
@@ -807,16 +911,16 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                       fill="none"
                       stroke="#fbbf24"
                       strokeWidth="2.2"
-                      points={buildCurvePath(pixelSample.bands7)}
+                      points={buildCurvePath(pixelSample.bands10)}
                     />
-                    {pixelSample.bands7.map((r, i) => {
-                      const x = 28 + (i / 6) * 240;
+                    {pixelSample.bands10.map((r, i) => {
+                      const x = 28 + (i / Math.max(1, pixelSample.bands10.length - 1)) * 240;
                       const y = 108 - (Math.min(0.6, r) / 0.6) * 94;
-                      return <circle key={i} cx={x} cy={y} r={3} fill="#fde047" />;
+                      return <circle key={i} cx={x} cy={y} r={2.6} fill="#fde047" />;
                     })}
 
                     {SPECTRAL_WAVELENGTHS.map((w, i) => {
-                      const x = 28 + (i / 6) * 240;
+                      const x = 28 + (i / Math.max(1, SPECTRAL_WAVELENGTHS.length - 1)) * 240;
                       return (
                         <text
                           key={w.band}
@@ -824,7 +928,7 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                           y={122}
                           textAnchor="middle"
                           fill="#cbd5e1"
-                          fontSize="7.5"
+                          fontSize="6.8"
                           fontFamily="JetBrains Mono"
                         >
                           {w.band}
@@ -840,20 +944,36 @@ export const MultiSensorRSWorkspace: React.FC<MultiSensorRSWorkspaceProps> = ({
                   </div>
                 </div>
 
-                {/* NDVI Quantitative Scale Bar */}
-                <div className="mt-2.5 border-t border-slate-300/40 pt-2 dark:border-slate-800/80">
-                  <div className="font-mono-tabular mb-1 flex justify-between text-[9px] opacity-70">
-                    <span>-1.0 WATER</span>
-                    <span>NDVI SCALE</span>
-                    <span>+1.0 DENSE</span>
+                {/* Scientific NDVI & NDWI Scale Bars */}
+                <div className="mt-2.5 space-y-2 border-t border-slate-300/40 pt-2 dark:border-slate-800/80">
+                  <div>
+                    <div className="font-mono-tabular mb-1 flex justify-between text-[8.5px] opacity-75">
+                      <span>WATER (&lt;-0.05)</span>
+                      <span>CONCRETE / SOIL (0.0–0.14)</span>
+                      <span>CROPS (&gt;0.30)</span>
+                    </div>
+                    <div
+                      className="h-2 w-full rounded-sm"
+                      style={{
+                        background:
+                          'linear-gradient(90deg, #08306b 0%, #737373 25%, #b8a88a 42%, #d9ef8b 62%, #1a9850 85%, #006837 100%)',
+                      }}
+                    />
                   </div>
-                  <div
-                    className="h-2 w-full rounded-sm"
-                    style={{
-                      background:
-                        'linear-gradient(90deg, #0f3da6 0%, #ad8f61 30%, #ebdb47 60%, #0f9e38 100%)',
-                    }}
-                  />
+                  <div>
+                    <div className="font-mono-tabular mb-1 flex justify-between text-[8.5px] opacity-75">
+                      <span>DRY LAND / NON-WATER (&lt; 0.0)</span>
+                      <span>NDWI / MNDWI</span>
+                      <span>OPEN WATER (&gt; +0.05)</span>
+                    </div>
+                    <div
+                      className="h-2 w-full rounded-sm"
+                      style={{
+                        background:
+                          'linear-gradient(90deg, #2b2b2b 0%, #5c5346 58%, #38bdf8 78%, #0284c7 100%)',
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
             </aside>

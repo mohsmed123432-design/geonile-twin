@@ -24,6 +24,7 @@ export interface ActiveTarget {
   northing: number;
   elevationM: number | null;
   extentKm: number;
+  revisionId: number;
   updatedFromStage: TargetUpdateSource;
   zoom: number;
   pitch: number;
@@ -34,6 +35,8 @@ export interface ActiveTarget {
 /** Alias kept for backward compatibility across modules */
 export type ActiveLocation = ActiveTarget;
 
+let globalRevisionSeq = 1;
+
 export function createActiveTarget(input: {
   lat: number;
   lon: number;
@@ -41,6 +44,7 @@ export function createActiveTarget(input: {
   arabicName?: string;
   extentKm?: number;
   elevationM?: number | null;
+  revisionId?: number;
   updatedFromStage?: TargetUpdateSource;
   zoom?: number;
   pitch?: number;
@@ -50,6 +54,7 @@ export function createActiveTarget(input: {
   const utm = latLonToUtm(input.lat, input.lon);
   const labelEn = input.name;
   const labelAr = input.arabicName || input.name;
+  const revisionId = input.revisionId ?? ++globalRevisionSeq;
   return {
     name: input.name,
     arabicName: input.arabicName,
@@ -63,6 +68,7 @@ export function createActiveTarget(input: {
     northing: Math.round(utm.northing),
     elevationM: input.elevationM ?? null,
     extentKm: input.extentKm ?? 2,
+    revisionId,
     updatedFromStage: input.updatedFromStage ?? 'DEFAULT',
     zoom: input.zoom ?? 16,
     pitch: input.pitch ?? 52,
@@ -80,13 +86,13 @@ export const DEFAULT_ACTIVE_LOCATION: ActiveTarget = createActiveTarget({
   arabicName: 'كلية بنها-ووهان للدراسات العليا (فرع العبور)',
   lat: 30.243596,
   lon: 31.457825,
-  extentKm: 2,
-  elevationM: 76,
+  extentKm: 0.5,
+  elevationM: 88,
   updatedFromStage: 'DEFAULT',
   zoom: 18,
   pitch: 55,
   bearing: -15,
-  altKm: 0.08,
+  altKm: 0.088,
 });
 
 export const DEFAULT_ACTIVE_TARGET = DEFAULT_ACTIVE_LOCATION;

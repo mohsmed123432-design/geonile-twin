@@ -22,8 +22,13 @@ import {
 } from 'lucide-react';
 import { orbitalAudio } from '../lib/audio';
 import {
+  computeGeodesicMeasurementFeature,
+  type MeasuredGisFeature,
+} from '../lib/egyptianCadastral';
+import {
   type BasemapId,
   buildGibsTileUrl,
+  computeExtentKmFromZoom,
   fetchPointTelemetry,
   formatIsoDateOffset,
   type GeeLayerConfig,
@@ -36,6 +41,11 @@ import {
   type SpatialBookmark,
   STRATEGIC_BOOKMARKS,
 } from '../lib/globalEoApis';
+import {
+  type GisToolMode,
+  Stage5GisMeasurementSuite,
+  Stage5GisMeasurementToolbar,
+} from '../components/Stage5GisMeasurementSuite';
 import {
   type ActiveTarget,
   createActiveTarget,
@@ -138,6 +148,20 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
   const [telemetryLoading, setTelemetryLoading] = useState<boolean>(false);
   const telemetryReqIdRef = useRef<number>(0);
 
+  // Part 2: GIS Engineering & Egyptian Cadastral Measurement Suite State
+  const [measureMode, setMeasureMode] = useState<GisToolMode>('INSPECT');
+  const [measurePanelOpen, setMeasurePanelOpen] = useState<boolean>(false);
+  const [draftCoords, setDraftCoords] = useState<Array<[number, number]>>([]);
+  const [savedFeatures, setSavedFeatures] = useState<MeasuredGisFeature[]>([]);
+  const [bufferRadiusM, setBufferRadiusM] = useState<number>(250);
+  const labelMarkersRef = useRef<maplibregl.Marker[]>([]);
+
+  const measureModeRef = useRef<GisToolMode>(measureMode);
+  measureModeRef.current = measureMode;
+  const bufferRadiusRef = useRef<number>(bufferRadiusM);
+  bufferRadiusRef.current = bufferRadiusM;
+  const featureSeqRef = useRef<number>(1);
+
   // Helper to resolve current active comparison overlay URL & maxzoom
   const getActiveOverlaySpec = useCallback(() => {
     if (activeGeeId) {
@@ -195,15 +219,16 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
           const shortName =
             report.locationName.split(',')[0].trim() || report.locationName;
           lastSyncedKeyRef.current = `${lat.toFixed(5)},${lon.toFixed(5)}`;
+          const zoomNow = mainMapRef.current?.getZoom() ?? 15;
           onSelectLocationRef.current(
             createActiveTarget({
               name: shortName,
               lat,
               lon,
               elevationM: report.elevationM,
-              extentKm: activeExtentRef.current,
+              extentKm: computeExtentKmFromZoom(lat, zoomNow),
               updatedFromStage: 'GLOBAL_EO_LAB',
-              zoom: mainMapRef.current?.getZoom() ?? 15,
+              zoom: zoomNow,
               pitch: mainMapRef.current?.getPitch() ?? 52,
               bearing: mainMapRef.current?.getBearing() ?? 0,
             })
@@ -292,10 +317,96 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
       } catch {
         // Sky optional on older contexts
       }
+
+      // Initialize Vector GeoJSON Sources & Layers for GIS Cadastral Measurements
+      const emptyFc: GeoJSON.FeatureCollection = { type: 'FeatureCollection', features: [] };
+      if (!map.getSource('gis-polys-src')) {
+        map.addSource('gis-polys-src', { type: 'geojson', data: emptyFc });
+        map.addLayer({
+          id: 'gis-polys-fill',
+          type: 'fill',
+          source: 'gis-polys-src',
+          paint: {
+            'fill-color': [
+              'match',
+              ['get', 'kind'],
+              'SPATIAL_BUFFER',
+              '#f59e0b',
+              '#10b981',
+            ],
+            'fill-opacity': 0.24,
+          },
+        });
+        map.addLayer({
+          id: 'gis-polys-line',
+          type: 'line',
+          source: 'gis-polys-src',
+          paint: {
+            'line-color': [
+              'match',
+              ['get', 'kind'],
+              'SPATIAL_BUFFER',
+              '#f59e0b',
+              '#34d399',
+            ],
+            'line-width': 2.6,
+          },
+        });
+      }
+
+      if (!map.getSource('gis-lines-src')) {
+        map.addSource('gis-lines-src', { type: 'geojson', data: emptyFc });
+        map.addLayer({
+          id: 'gis-lines-layer',
+          type: 'line',
+          source: 'gis-lines-src',
+          paint: {
+            'line-color': '#38bdf8',
+            'line-width': 3.0,
+            'line-dasharray': [2, 1.2],
+          },
+        });
+      }
+
+      if (!map.getSource('gis-pts-src')) {
+        map.addSource('gis-pts-src', { type: 'geojson', data: emptyFc });
+        map.addLayer({
+          id: 'gis-pts-layer',
+          type: 'circle',
+          source: 'gis-pts-src',
+          paint: {
+            'circle-radius': 5.5,
+            'circle-color': '#ffffff',
+            'circle-stroke-width': 2.5,
+            'circle-stroke-color': '#0284c7',
+          },
+        });
+      }
+
       void inspectLocation(initLoc.lat, initLoc.lon);
     });
 
     map.on('click', (e: maplibregl.MapMouseEvent) => {
+      const modeNow = measureModeRef.current;
+      if (modeNow === 'AREA' || modeNow === 'DISTANCE') {
+        orbitalAudio.playClick(1046.5);
+        setDraftCoords((prev) => [...prev, [e.lngLat.lng, e.lngLat.lat]]);
+        return;
+      }
+      if (modeNow === 'BUFFER') {
+        orbitalAudio.playLockTone(523.25, 783.99);
+        const feat = computeGeodesicMeasurementFeature(
+          `BUF-${String(featureSeqRef.current++).padStart(2, '0')}`,
+          'SPATIAL_BUFFER',
+          [[e.lngLat.lng, e.lngLat.lat]],
+          bufferRadiusRef.current
+        );
+        if (feat) {
+          setSavedFeatures((prev) => [...prev, feat]);
+        }
+        return;
+      }
+
       orbitalAudio.playClick(987.77);
       const shouldAuto = autoApplyRef.current;
       if (shouldAuto) {
@@ -305,7 +416,7 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
             name: `Map Pick (${e.lngLat.lat.toFixed(3)}°, ${e.lngLat.lng.toFixed(3)}°)`,
             lat: e.lngLat.lat,
             lon: e.lngLat.lng,
-            extentKm: activeExtentRef.current,
+            extentKm: computeExtentKmFromZoom(e.lngLat.lat, map.getZoom()),
             updatedFromStage: 'GLOBAL_EO_LAB',
             zoom: map.getZoom(),
             pitch: map.getPitch(),
@@ -319,12 +430,95 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
     mainMapRef.current = map;
 
     return () => {
+      labelMarkersRef.current.forEach((m) => m.remove());
+      labelMarkersRef.current = [];
       markerRef.current?.remove();
       markerRef.current = null;
       map.remove();
       mainMapRef.current = null;
     };
   }, [inspectLocation]);
+
+  // Synchronize GIS Measurement GeoJSON sources, centroid Arabic labels & cursor style
+  useEffect(() => {
+    const map = mainMapRef.current;
+    if (!map) return;
+
+    map.getCanvas().style.cursor = measureMode === 'INSPECT' ? '' : 'crosshair';
+
+    const syncSources = () => {
+      if (!map.isStyleLoaded()) return;
+      const polySrc = map.getSource('gis-polys-src') as maplibregl.GeoJSONSource | undefined;
+      const lineSrc = map.getSource('gis-lines-src') as maplibregl.GeoJSONSource | undefined;
+      const ptSrc = map.getSource('gis-pts-src') as maplibregl.GeoJSONSource | undefined;
+      if (!polySrc || !lineSrc || !ptSrc) return;
+
+      const liveDraft =
+        measureMode === 'AREA' && draftCoords.length >= 3
+          ? computeGeodesicMeasurementFeature('DRAFT', 'PARCEL_AREA', draftCoords)
+          : measureMode === 'DISTANCE' && draftCoords.length >= 2
+            ? computeGeodesicMeasurementFeature('DRAFT', 'DISTANCE_AZIMUTH', draftCoords)
+            : null;
+
+      const allToRender = [...savedFeatures, ...(liveDraft ? [liveDraft] : [])];
+
+      const polyFeatures: GeoJSON.Feature[] = allToRender
+        .filter((f) => f.kind === 'PARCEL_AREA' || f.kind === 'SPATIAL_BUFFER')
+        .map((f) => ({
+          type: 'Feature',
+          geometry: f.geometry,
+          properties: { id: f.id, kind: f.kind },
+        }));
+
+      const lineFeatures: GeoJSON.Feature[] = allToRender
+        .filter((f) => f.kind === 'DISTANCE_AZIMUTH')
+        .map((f) => ({
+          type: 'Feature',
+          geometry: f.geometry,
+          properties: { id: f.id },
+        }));
+
+      // If AREA draft only has 2 points so far, show connecting segment in lines
+      if (measureMode === 'AREA' && draftCoords.length === 2) {
+        lineFeatures.push({
+          type: 'Feature',
+          geometry: { type: 'LineString', coordinates: draftCoords },
+          properties: { id: 'DRAFT-EDGE' },
+        });
+      }
+
+      const ptFeatures: GeoJSON.Feature[] = draftCoords.map((coord, idx) => ({
+        type: 'Feature',
+        geometry: { type: 'Point', coordinates: coord },
+        properties: { idx },
+      }));
+
+      polySrc.setData({ type: 'FeatureCollection', features: polyFeatures });
+      lineSrc.setData({ type: 'FeatureCollection', features: lineFeatures });
+      ptSrc.setData({ type: 'FeatureCollection', features: ptFeatures });
+
+      // Update floating HTML centroid labels (works across all basemaps without PBF glyph URLs)
+      labelMarkersRef.current.forEach((m) => m.remove());
+      labelMarkersRef.current = allToRender.map((f) => {
+        const el = document.createElement('div');
+        el.dir = f.kind === 'DISTANCE_AZIMUTH' ? 'ltr' : 'rtl';
+        el.className =
+          'pointer-events-none whitespace-nowrap rounded-md border border-white/60 bg-slate-950/90 px-2 py-0.5 text-[11px] font-bold text-white shadow-lg backdrop-blur-sm';
+        el.textContent =
+          f.kind === 'PARCEL_AREA' && f.cadastral
+            ? f.cadastral.breakdownAr
+            : f.kind === 'SPATIAL_BUFFER' && f.cadastral
+              ? `Buffer ${f.bufferRadiusM}m • ${f.cadastral.breakdownAr}`
+              : f.label;
+        return new maplibregl.Marker({ element: el, anchor: 'center' })
+          .setLngLat([f.centroidLon, f.centroidLat])
+          .addTo(map);
+      });
+    };
+
+    if (map.isStyleLoaded()) syncSources();
+    else map.once('load', syncSources);
+  }, [measureMode, draftCoords, savedFeatures]);
 
   // Sync Stage 05 camera & telemetry whenever activeLocation changes via GlobalSearchBar or other stages
   useEffect(() => {
@@ -503,15 +697,16 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
     orbitalAudio.playLockTone(523.25, 783.99);
     lastSyncedKeyRef.current = `${telemetry.lat.toFixed(5)},${telemetry.lon.toFixed(5)}`;
     const shortName = telemetry.locationName.split(',')[0].trim() || telemetry.locationName;
+    const curZoom = mainMapRef.current?.getZoom() ?? 15;
     onSelectLocation(
       createActiveTarget({
         name: shortName,
         lat: telemetry.lat,
         lon: telemetry.lon,
         elevationM: telemetry.elevationM,
-        extentKm: activeLocation.extentKm,
+        extentKm: computeExtentKmFromZoom(telemetry.lat, curZoom),
         updatedFromStage: 'GLOBAL_EO_LAB',
-        zoom: mainMapRef.current?.getZoom() ?? 15,
+        zoom: curZoom,
         pitch: mainMapRef.current?.getPitch() ?? 52,
         bearing: mainMapRef.current?.getBearing() ?? 0,
       })
@@ -542,6 +737,63 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
     setSavedGeeLayers(next);
     saveGeeLayers(next);
     if (activeGeeId === id) setActiveGeeId(null);
+  };
+
+  const handleChangeMeasureMode = (nextMode: GisToolMode) => {
+    orbitalAudio.playClick(987.77);
+    setMeasureMode(nextMode);
+    setDraftCoords([]);
+    if (nextMode !== 'INSPECT') {
+      setMeasurePanelOpen(true);
+    }
+  };
+
+  const handleFinishDraft = () => {
+    if (measureMode === 'AREA' && draftCoords.length >= 3) {
+      const feat = computeGeodesicMeasurementFeature(
+        `PCL-${String(featureSeqRef.current++).padStart(2, '0')}`,
+        'PARCEL_AREA',
+        draftCoords
+      );
+      if (feat) {
+        setSavedFeatures((prev) => [...prev, feat]);
+        setDraftCoords([]);
+        orbitalAudio.playLockTone(523.25, 783.99);
+      }
+    } else if (measureMode === 'DISTANCE' && draftCoords.length >= 2) {
+      const feat = computeGeodesicMeasurementFeature(
+        `DST-${String(featureSeqRef.current++).padStart(2, '0')}`,
+        'DISTANCE_AZIMUTH',
+        draftCoords
+      );
+      if (feat) {
+        setSavedFeatures((prev) => [...prev, feat]);
+        setDraftCoords([]);
+        orbitalAudio.playLockTone(523.25, 783.99);
+      }
+    }
+  };
+
+  const handleApplyBufferToLatest = () => {
+    const target = savedFeatures[savedFeatures.length - 1];
+    if (!target) return;
+    let ring: Array<[number, number]> = [];
+    if (target.geometry.type === 'Polygon') {
+      ring = target.geometry.coordinates[0] as Array<[number, number]>;
+    } else if (target.geometry.type === 'LineString') {
+      ring = target.geometry.coordinates as Array<[number, number]>;
+    }
+    if (ring.length === 0) return;
+    const feat = computeGeodesicMeasurementFeature(
+      `BUF-${String(featureSeqRef.current++).padStart(2, '0')}`,
+      'SPATIAL_BUFFER',
+      ring,
+      bufferRadiusM
+    );
+    if (feat) {
+      setSavedFeatures((prev) => [...prev, feat]);
+      orbitalAudio.playLockTone(523.25, 783.99);
+    }
   };
 
   const activeSpec = getActiveOverlaySpec();
@@ -577,17 +829,26 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
 
       {!hudHidden && (
         <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 lg:p-4">
-          {/* TOP CONTROL BAR: ACTIVE AOI BADGE + BASEMAP + SPLIT SWIPE + GEE */}
+          {/* TOP CONTROL BAR: ACTIVE AOI BADGE + GIS MEASURE TOOLS + BASEMAP + SPLIT SWIPE + GEE */}
           <div className="pointer-events-auto studio-panel flex flex-wrap items-center justify-between gap-2 rounded-lg px-3.5 py-2">
-            {/* Active Location Telemetry Pill (controlled by GlobalSearchBar above) */}
-            <div className="flex items-center gap-2">
+            {/* Active Location Telemetry Pill + GIS Measurement Mode Strip */}
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-mono-tabular flex items-center gap-1.5 rounded-md border border-blue-500/35 bg-blue-500/10 px-2.5 py-1 text-[11px] font-bold text-blue-700 dark:border-sky-400/35 dark:bg-sky-500/15 dark:text-sky-200">
                 <Target className="h-3.5 w-3.5 shrink-0" />
-                <span className="max-w-[260px] truncate">{activeLocation.name}</span>
+                <span className="max-w-[200px] truncate">{activeLocation.name}</span>
                 <span className="opacity-70">
                   • {activeLocation.lat.toFixed(4)}°N, {activeLocation.lon.toFixed(4)}°E
                 </span>
               </span>
+
+              <Stage5GisMeasurementToolbar
+                mode={measureMode}
+                onChangeMode={handleChangeMeasureMode}
+                panelOpen={measurePanelOpen}
+                onTogglePanelOpen={() => setMeasurePanelOpen((v) => !v)}
+                featureCount={savedFeatures.length}
+                theme={theme}
+              />
             </div>
 
             {/* Right Controls: 3D Terrain, Basemap, Split-Screen Swipe, GEE Connector */}
@@ -864,8 +1125,30 @@ export const GlobalEOLabWorkspace: React.FC<GlobalEOLabWorkspaceProps> = ({
               </div>
             </aside>
 
-            {/* RIGHT PANEL: LIVE POINT-CLICK SCIENTIFIC TELEMETRY INSPECTOR */}
-            <aside className="pointer-events-auto flex max-h-full w-84 flex-col gap-2.5 overflow-y-auto pl-0.5">
+            {/* RIGHT PANEL: GIS CADASTRAL SUITE (COLLAPSIBLE) + LIVE POINT TELEMETRY INSPECTOR */}
+            <aside className="pointer-events-auto flex max-h-full w-88 flex-col gap-2.5 overflow-y-auto pl-0.5">
+              <Stage5GisMeasurementSuite
+                mode={measureMode}
+                onChangeMode={handleChangeMeasureMode}
+                draftCoords={draftCoords}
+                savedFeatures={savedFeatures}
+                bufferRadiusM={bufferRadiusM}
+                onChangeBufferRadiusM={setBufferRadiusM}
+                onUndoVertex={() => setDraftCoords((prev) => prev.slice(0, -1))}
+                onFinishDraft={handleFinishDraft}
+                onClearAll={() => {
+                  setDraftCoords([]);
+                  setSavedFeatures([]);
+                }}
+                onApplyBufferToLatest={handleApplyBufferToLatest}
+                onDeleteFeature={(id) =>
+                  setSavedFeatures((prev) => prev.filter((f) => f.id !== id))
+                }
+                panelOpen={measurePanelOpen}
+                onTogglePanelOpen={() => setMeasurePanelOpen((v) => !v)}
+                theme={theme}
+              />
+
               <div className="studio-panel rounded-lg p-3.5">
                 <div className="flex items-center justify-between border-b border-slate-300/40 pb-2 dark:border-slate-800/80">
                   <span className="font-mono-tabular flex items-center gap-1.5 text-[11px] font-bold tracking-[0.1em] text-blue-700 dark:text-cyan-300">

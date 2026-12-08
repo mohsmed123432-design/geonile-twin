@@ -77,7 +77,7 @@ export const STRATEGIC_BOOKMARKS: SpatialBookmark[] = [
     zoom: 18,
     pitch: 55,
     bearing: -15,
-    defaultExtentKm: 2,
+    defaultExtentKm: 0.5,
     descriptionAr:
       'المقر الرئيسي لكلية بنها-ووهان للدراسات العليا وقسم الجيوماتكس بمدينة العبور — لقطة معمارية دقيقة للحرم الجامعي.',
     descriptionEn:
@@ -170,6 +170,18 @@ export function saveGeeLayers(list: GeeLayerConfig[]): void {
   } catch {
     // Ignore quota errors
   }
+}
+
+export function computeExtentKmFromZoom(lat: number, zoom: number): number {
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const metersPerPx = (156543.03392 * cosLat) / Math.pow(2, zoom);
+  const rawKm = (metersPerPx * 460) / 1000;
+  if (zoom >= 16.5 || rawKm <= 0.72) return 0.5;
+  if (rawKm <= 1.45) return 1;
+  if (rawKm <= 3.3) return 2;
+  if (rawKm <= 9.0) return 5;
+  if (rawKm <= 28.0) return 16;
+  return 50;
 }
 
 export function buildGibsTileUrl(spec: GibsLayerSpec, dateStr: string): string {
@@ -353,7 +365,7 @@ const LOCAL_LANDMARKS: SearchPlaceResult[] = [
     lat: 30.243596,
     lon: 31.457825,
     zoom: 18,
-    defaultExtentKm: 2,
+    defaultExtentKm: 0.5,
   },
   {
     name: 'Benha University Main Campus (جامعة بنها)',

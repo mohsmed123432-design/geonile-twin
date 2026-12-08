@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import {
   Activity,
+  Loader2,
   Plane,
   Scissors,
   Sliders,
@@ -31,7 +32,7 @@ export interface LidarLabWorkspaceProps {
   theme: ThemeMode;
 }
 
-type ColorMode = 'ELEVATION' | 'ASPRS' | 'INTENSITY';
+type ColorMode = 'ELEVATION' | 'ASPRS' | 'INTENSITY' | 'RGB';
 
 interface ProfileSample {
   distM: number;
@@ -41,6 +42,7 @@ interface ProfileSample {
 }
 
 const LIDAR_VERT = /* glsl */ `
+  attribute vec3 color;
   attribute float aElevNorm;
   attribute float aClass;
   attribute float aIntensity;
@@ -51,7 +53,6 @@ const LIDAR_VERT = /* glsl */ `
   uniform float uShowCls5;
   uniform float uShowCls6;
   uniform float uShowCls9;
-  uniform float uShowCls14;
 
   uniform int uSliceEnabled;
   uniform int uIsolateSlice;
@@ -91,8 +92,7 @@ const LIDAR_VERT = /* glsl */ `
     if (aClass < 3.0 && uShowCls2 < 0.5) vis = 0.0;
     else if (aClass >= 3.0 && aClass < 5.5 && uShowCls5 < 0.5) vis = 0.0;
     else if (aClass >= 5.5 && aClass < 7.0 && uShowCls6 < 0.5) vis = 0.0;
-    else if (aClass >= 7.0 && aClass < 10.0 && uShowCls9 < 0.5) vis = 0.0;
-    else if (aClass >= 10.0 && uShowCls14 < 0.5) vis = 0.0;
+    else if (aClass >= 7.0 && uShowCls9 < 0.5) vis = 0.0;
 
     float inSlice = 0.0;
     if (uSliceEnabled == 1) {
@@ -112,6 +112,8 @@ const LIDAR_VERT = /* glsl */ `
       col = asprsColor(aClass) * (0.74 + 0.34 * aIntensity);
     } else if (uColorMode == 2) {
       col = mix(vec3(0.18, 0.22, 0.28), vec3(0.96, 0.72, 0.22), aIntensity);
+    } else if (uColorMode == 3) {
+      col = clamp(color * 1.15, 0.04, 1.0);
     }
 
     if (uSliceEnabled == 1 && inSlice > 0.5 && uIsolateSlice == 0) {
@@ -168,15 +170,19 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cloudData = useMemo(
     () => generateLidarPointCloud(domainExtentKm, realPatch, osmData),
-    [domainExtentKm, realPatch, osmData]
+    [activeLocation.lat, activeLocation.lon, activeLocation.revisionId, domainExtentKm, realPatch, osmData]
   );
   const cloudDataRef = useRef(cloudData);
   cloudDataRef.current = cloudData;
+  const pointsGeoRef = useRef<THREE.BufferGeometry | null>(null);
   const pointsMeshRef = useRef<THREE.Points | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const targetBeaconRef = useRef<THREE.Group | null>(null);
   const isDay = theme === 'day';
 
-  const [colorMode, setColorMode] = useState<ColorMode>('ELEVATION');
+  const [colorMode, setColorMode] = useState<ColorMode>('RGB');
   const [pointBudget, setPointBudget] = useState<number>(220000);
   const [pointSize, setPointSize] = useState<number>(2.8);
   const [uavActive, setUavActive] = useState<boolean>(true);
@@ -185,7 +191,6 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
     5: true,
     6: true,
     9: true,
-    14: true,
   });
 
   const [sliceEnabled, setSliceEnabled] = useState<boolean>(true);
@@ -234,10 +239,11 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
 
     const samples: ProfileSample[] = [];
     const stride = 6;
-    const { positions, elevationsM, classes, minElevM, maxElevM } = cloudData;
+    const { pointCount, positions, elevationsM, classes, minElevM, maxElevM } = cloudData;
+    if (pointCount === 0) return samples;
     const span = Math.max(1, maxElevM - minElevM);
 
-    for (let i = 0; i < LIDAR_TOTAL_POINTS; i += stride) {
+    for (let i = 0; i < pointCount; i += stride) {
       const cls = classes[i] as AsprsClassId;
       if (!classVisibility[cls]) continue;
 
@@ -267,9 +273,11 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(stateRef.current.theme === 'day' ? '#dce5ef' : '#04070f');
+    sceneRef.current = scene;
 
     const camera = new THREE.PerspectiveCamera(44, width / height, 0.2, 500);
-    camera.position.set(-54, 44, 62);
+    camera.position.set(-54, 48, 62);
+    cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
@@ -278,6 +286,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
     renderer.setSize(width, height);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -317,7 +326,6 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
         uShowCls5: { value: 1 },
         uShowCls6: { value: 1 },
         uShowCls9: { value: 1 },
-        uShowCls14: { value: 1 },
         uSliceEnabled: { value: 1 },
         uIsolateSlice: { value: 0 },
         uSlicePos: { value: 0 },
@@ -327,7 +335,23 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
         uUavScanPos: { value: new THREE.Vector2(0, 0) },
       },
     });
-    const pointsMesh = new THREE.Points(cloudDataRef.current.geometry, lidarMat);
+    // Persistent dynamic BufferGeometry so location updates mutate GPU Float32Arrays in-place
+    const initialCloud = cloudDataRef.current;
+    const pointsGeo = new THREE.BufferGeometry();
+    const posAttr = new THREE.BufferAttribute(new Float32Array(initialCloud.positions), 3);
+    const colAttr = new THREE.BufferAttribute(new Float32Array(initialCloud.colors), 3);
+    const elevAttr = new THREE.BufferAttribute(new Float32Array(initialCloud.elevNorm), 1);
+    const clsAttr = new THREE.BufferAttribute(new Float32Array(initialCloud.classes), 1);
+    const intenAttr = new THREE.BufferAttribute(new Float32Array(initialCloud.intensities), 1);
+    pointsGeo.setAttribute('position', posAttr);
+    pointsGeo.setAttribute('color', colAttr);
+    pointsGeo.setAttribute('aElevNorm', elevAttr);
+    pointsGeo.setAttribute('aClass', clsAttr);
+    pointsGeo.setAttribute('aIntensity', intenAttr);
+    pointsGeoRef.current = pointsGeo;
+
+    const pointsMesh = new THREE.Points(pointsGeo, lidarMat);
+    pointsMesh.frustumCulled = false;
     scene.add(pointsMesh);
     pointsMeshRef.current = pointsMesh;
 
@@ -417,19 +441,22 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       dayGrid.visible = dayMode;
       nightGrid.visible = !dayMode;
 
-      cloudDataRef.current.geometry.setDrawRange(0, st.pointBudget);
+      const activeCount = cloudDataRef.current.pointCount;
+      (pointsGeoRef.current ?? pointsMesh.geometry).setDrawRange(
+        0,
+        Math.min(st.pointBudget, activeCount)
+      );
       centerBeacon.position.y = cloudDataRef.current.centerWorldY;
       bCrown.rotation.y = t * 1.9;
       bRing.scale.setScalar(1 + Math.sin(t * 2.8) * 0.14);
 
       lidarMat.uniforms.uPointSize.value = st.pointSize;
       lidarMat.uniforms.uColorMode.value =
-        st.colorMode === 'ELEVATION' ? 0 : st.colorMode === 'ASPRS' ? 1 : 2;
+        st.colorMode === 'ELEVATION' ? 0 : st.colorMode === 'ASPRS' ? 1 : st.colorMode === 'INTENSITY' ? 2 : 3;
       lidarMat.uniforms.uShowCls2.value = st.classVisibility[2] ? 1 : 0;
       lidarMat.uniforms.uShowCls5.value = st.classVisibility[5] ? 1 : 0;
       lidarMat.uniforms.uShowCls6.value = st.classVisibility[6] ? 1 : 0;
       lidarMat.uniforms.uShowCls9.value = st.classVisibility[9] ? 1 : 0;
-      lidarMat.uniforms.uShowCls14.value = st.classVisibility[14] ? 1 : 0;
 
       const angRad = (st.sliceAngleDeg * Math.PI) / 180;
       const slicePosW = (st.slicePosM / 100) * (LIDAR_WORLD_SPAN / 2) * 0.85;
@@ -477,10 +504,15 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
       window.removeEventListener('resize', onResize);
       controls.dispose();
       lidarMat.dispose();
+      pointsGeoRef.current?.dispose();
       sliceBoxGeo.dispose();
       sliceBoxEdges.dispose();
       fanGeo.dispose();
+      pointsGeoRef.current = null;
       pointsMeshRef.current = null;
+      sceneRef.current = null;
+      cameraRef.current = null;
+      rendererRef.current = null;
       targetBeaconRef.current = null;
       renderer.dispose();
       if (renderer.domElement.parentElement === container) {
@@ -489,15 +521,35 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
     };
   }, []);
 
-  // Swap point cloud BufferGeometry cleanly when location or extent changes
+  // Step 5: Hard GPU Buffer Replacement — dispose old BufferGeometry, instantiate brand-new BufferGeometry with fresh Float32Array attributes, and force render frame
   useEffect(() => {
-    if (pointsMeshRef.current) {
-      pointsMeshRef.current.geometry = cloudData.geometry;
+    const pointsMesh = pointsMeshRef.current;
+    if (!pointsMesh) return;
+
+    const oldGeo = pointsMesh.geometry;
+    const newGeo = new THREE.BufferGeometry();
+    newGeo.setAttribute('position', new THREE.BufferAttribute(cloudData.positions, 3));
+    newGeo.setAttribute('color', new THREE.BufferAttribute(cloudData.colors, 3));
+    newGeo.setAttribute('aElevNorm', new THREE.BufferAttribute(cloudData.elevNorm, 1));
+    newGeo.setAttribute('aClass', new THREE.BufferAttribute(cloudData.classes, 1));
+    newGeo.setAttribute('aIntensity', new THREE.BufferAttribute(cloudData.intensities, 1));
+    newGeo.setDrawRange(0, Math.min(stateRef.current.pointBudget, cloudData.pointCount));
+    newGeo.computeBoundingSphere();
+
+    pointsMesh.geometry = newGeo;
+    pointsGeoRef.current = newGeo;
+    if (oldGeo && oldGeo !== newGeo) {
+      oldGeo.dispose();
     }
-    return () => {
-      cloudData.geometry.dispose();
-    };
-  }, [cloudData]);
+
+    if (targetBeaconRef.current) {
+      targetBeaconRef.current.position.set(0, cloudData.centerWorldY, 0);
+    }
+
+    if (rendererRef.current && sceneRef.current && cameraRef.current) {
+      rendererRef.current.render(sceneRef.current, cameraRef.current);
+    }
+  }, [cloudData, activeLocation.lat, activeLocation.lon, activeLocation.revisionId, domainExtentKm]);
 
   const centerCoordsLabel = useMemo(() => {
     const utm = latLonToUtm(activeLocation.lat, activeLocation.lon);
@@ -520,6 +572,22 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
         className="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing"
       />
 
+      {patchLoading && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-slate-950/25 backdrop-blur-[2px]">
+          <div className="studio-panel flex items-center gap-3 rounded-xl px-4 py-3 shadow-2xl">
+            <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-sky-400" />
+            <div>
+              <div className="font-mono-tabular text-xs font-bold">
+                Scanning Real 3D LiDAR Point Cloud...
+              </div>
+              <div className="font-mono-tabular text-[10px] opacity-75">
+                {activeLocation.name} • {centerCoordsLabel} ({domainExtentKm}×{domainExtentKm} km)
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {!hudHidden && (
         <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-between p-3 lg:p-4">
           {/* TOP TELEMETRY & COLORATION STRIP */}
@@ -528,22 +596,26 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
               <span className="flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
                 <Sparkles className="h-3.5 w-3.5" />
                 {patchLoading
-                  ? 'SYNCING REAL DEM...'
-                  : cloudData.isLiveDem
-                    ? `LIVE AWS DEM LiDAR (${activeLocation.name})`
-                    : `LiDAR CLOUD (${activeLocation.name})`}
+                  ? `Scanning Live LiDAR [${activeLocation.lat.toFixed(4)}°, ${activeLocation.lon.toFixed(4)}°]...`
+                  : `TILE SYNC: LIVE ESRI z${cloudData.rgbZoom} + DEM z${cloudData.demZoom} ✓`}
               </span>
               <span className="opacity-35">|</span>
               <span>
-                POINTS: <strong className="text-blue-700 dark:text-sky-300">{pointBudget.toLocaleString()}</strong> /{' '}
+                CENTER PIN: <strong className="text-emerald-700 dark:text-emerald-300">{cloudData.centerElevM.toFixed(1)} m ASL</strong>
+              </span>
+              <span className="opacity-35">|</span>
+              <span>
+                POINTS: <strong className="text-blue-700 dark:text-sky-300">{Math.min(pointBudget, cloudData.pointCount).toLocaleString()}</strong> /{' '}
                 {LIDAR_TOTAL_POINTS.toLocaleString()}
               </span>
               <span className="opacity-35">|</span>
               <span>
                 AOI: {domainExtentKm}×{domainExtentKm} km • {centerCoordsLabel}
                 {cloudData.osmBuildingsCount > 0
-                  ? ` • ${cloudData.osmBuildingsCount} OSM Buildings`
-                  : ` • ${densityPtsM2} idx`}
+                  ? ` • ${cloudData.osmBuildingsCount} OSM Bldgs`
+                  : cloudData.detectedRoofPixels > 0
+                    ? ' • Morph Roofs + DTM'
+                    : ` • ${densityPtsM2} idx`}
               </span>
             </div>
 
@@ -551,6 +623,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
               <div className="studio-subcard flex items-center rounded-md p-0.5">
                 {(
                   [
+                    { id: 'RGB', label: 'True RGB' },
                     { id: 'ELEVATION', label: 'Elevation Ramp' },
                     { id: 'ASPRS', label: 'ASPRS Class' },
                     { id: 'INTENSITY', label: 'Intensity' },
@@ -603,14 +676,14 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
             <aside className="pointer-events-auto flex max-h-full w-74 flex-col gap-2.5 overflow-y-auto pr-0.5">
               <div className="studio-panel rounded-lg p-3">
                 <div className="flex items-center justify-between border-b border-slate-300/40 pb-2 dark:border-slate-800/80">
-                  <span className="font-mono-tabular flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em]">
+                    <span className="font-mono-tabular flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em]">
                     <Sliders className="h-3.5 w-3.5 text-blue-600 dark:text-sky-400" />
-                    ASPRS CLASS FILTER ({activeClassCount}/5)
+                    ASPRS CLASS FILTER ({activeClassCount}/4)
                   </span>
                   <button
                     onClick={() => {
                       orbitalAudio.playClick(880);
-                      setClassVisibility({ 2: true, 5: false, 6: false, 9: true, 14: false });
+                      setClassVisibility({ 2: true, 5: false, 6: false, 9: true });
                       setColorMode('ASPRS');
                     }}
                     className={`font-mono-tabular rounded px-1.5 py-0.5 text-[9px] font-bold ${
@@ -663,7 +736,7 @@ export const LidarLabWorkspace: React.FC<LidarLabWorkspaceProps> = ({
                 <button
                   onClick={() => {
                     orbitalAudio.playClick(932.33);
-                    setClassVisibility({ 2: true, 5: true, 6: true, 9: true, 14: true });
+                    setClassVisibility({ 2: true, 5: true, 6: true, 9: true });
                   }}
                   className="studio-subcard font-mono-tabular mt-2 w-full rounded py-1 text-[10px] font-bold transition hover:border-blue-400"
                 >
